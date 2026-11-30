@@ -7,10 +7,10 @@ require (
 	github.com/containerd/nri v0.12.5
 	github.com/kai-scheduler/gpu-fractioning/pkg v0.0.0
 	google.golang.org/grpc v1.85.0
-	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
-	k8s.io/client-go v0.37.2
-	k8s.io/cri-api v0.37.2
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
+	k8s.io/client-go v0.37.3
+	k8s.io/cri-api v0.37.3
 )
 
 replace github.com/kai-scheduler/gpu-fractioning/pkg => ./pkg
