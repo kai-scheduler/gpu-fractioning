@@ -165,8 +165,11 @@ cgroup, which a container's own cgroup namespace does not show. fractiond reads
 
 fractiond becomes ready only once `dmem.capacity` lists at least one GPU VRAM
 region. On a node without one (an older kernel, `amdgpu` not bound, or the mount
-missing) it stays not ready and logs why, so a DaemonSet rollout stops there
-instead of every GPU pod failing.
+missing) it is not ready and logs why once, so a DaemonSet rollout stops there
+instead of every GPU pod failing. While not ready it re-reads `dmem.capacity`
+every 30 seconds and becomes ready on its own, without another NRI connection,
+once `amdgpu` registers its regions (for example when the driver binds after
+fractiond started).
 
 `--retroactive-enforcement` (on by default) re-applies the limits when fractiond
 connects to the runtime: a fractional container created while fractiond was not
@@ -204,8 +207,8 @@ neighbor on the same GPU allocated its 20 GiB.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| fractiond not ready: `cannot check the node's dmem regions` | `dmem.capacity` cannot be read: mount the host's `/sys/fs/cgroup` read-only at `/host/sys/fs/cgroup`, or point `--dmem-capacity-file` at it. |
-| fractiond not ready: `no GPU VRAM is a dmem region on this node` | The kernel is older than 6.15, `CONFIG_CGROUP_DMEM` is off, or `amdgpu` is not bound to the GPUs. |
+| fractiond not ready: `cannot check the node's dmem regions` | `dmem.capacity` cannot be read: mount the host's `/sys/fs/cgroup` read-only at `/host/sys/fs/cgroup`, or point `--dmem-capacity-file` at it. fractiond retries every 30 seconds while not ready. |
+| fractiond not ready: `no GPU VRAM is a dmem region on this node` | The kernel is older than 6.15, `CONFIG_CGROUP_DMEM` is off, or `amdgpu` is not bound to the GPUs. If `amdgpu` is still loading, wait: fractiond re-checks every 30 seconds and turns ready when the regions appear. |
 | Container creation fails: `GPU <address> has no dmem VRAM region` | `gpus.devices` names a GPU this node has no region for: a wrong address, or a GPU without `amdgpu`. With `--fail-open` the container starts uncapped instead. |
 | Container creation fails: `no GPU assigned` | The pod has GPU-memory annotations but no `gpus.devices` for that container. The scheduler must name the GPU. |
 | Container creation fails: `not a PCI address` | `gpus.devices` holds something else (an NVIDIA UUID, an index, `all`). Use the PCI address, for example `0000:03:00.0` (`lspci -D`). |

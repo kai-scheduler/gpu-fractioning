@@ -410,3 +410,27 @@ func TestSynchronizeAMDReadsCapacityOnce(t *testing.T) {
 		t.Fatalf("dmem.capacity read %d times in one Synchronize, want 1", reads)
 	}
 }
+
+// TestAMDReadinessRecheckRestart checks that starting the re-check again stops
+// the one already running, so no orphan can mark the plugin ready later.
+func TestAMDReadinessRecheckRestart(t *testing.T) {
+	p := newAMDPlugin(t, amdOptions{capacity: capacity(""), recheck: time.Hour})
+	p.startAMDRecheck()
+	p.recheckMu.Lock()
+	first := p.recheckDone
+	p.recheckMu.Unlock()
+	p.startAMDRecheck()
+	select {
+	case <-first:
+	default:
+		t.Fatal("the first readiness re-check is still running after a second start")
+	}
+}
+
+// TestAMDReadinessRecheckZeroInterval checks that a zero interval falls back to
+// the default instead of panicking in time.NewTicker.
+func TestAMDReadinessRecheckZeroInterval(t *testing.T) {
+	p := newAMDPlugin(t, amdOptions{capacity: capacity("")})
+	p.amdRecheck = 0
+	p.startAMDRecheck()
+}

@@ -354,15 +354,26 @@ func (p *Plugin) checkAMDNode(ctx context.Context, logNotReady bool) (map[string
 // CreateContainer reads dmem.capacity itself, so new containers are limited as
 // soon as the regions exist; running containers that miss a limit are
 // re-applied on the next Synchronize.
+//
+// It stops a re-check that is already running first, under the same lock, so
+// at most one runs and an orphaned one cannot mark the plugin ready later.
 func (p *Plugin) startAMDRecheck() {
+	interval := p.amdRecheck
+	if interval <= 0 {
+		interval = DefaultAMDReadinessRecheck
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	p.recheckMu.Lock()
+	if p.stopRecheck != nil {
+		p.stopRecheck()
+		<-p.recheckDone
+	}
 	p.stopRecheck, p.recheckDone = cancel, done
 	p.recheckMu.Unlock()
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(p.amdRecheck)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
