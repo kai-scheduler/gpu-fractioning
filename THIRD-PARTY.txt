@@ -227,7 +227,7 @@ github.com/go-openapi/swag
     License:      LICENSE [text cfc7749b96f6]
 
 github.com/google/cel-go
-    Version:      v0.29.2
+    Version:      v0.30.0
     Source:       https://github.com/google/cel-go
     Linked into:  operator
     License:      LICENSE [text 4cdb9af102df]
@@ -2192,7 +2192,7 @@ text 4bbe3b885e8c — applies to:
 
 ------------------------------------------------------------------------------
 text 4cdb9af102df — applies to:
-    github.com/google/cel-go@v0.29.2 (LICENSE)
+    github.com/google/cel-go@v0.30.0 (LICENSE)
 ------------------------------------------------------------------------------
 
 
