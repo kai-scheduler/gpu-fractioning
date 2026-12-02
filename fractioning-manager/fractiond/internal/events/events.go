@@ -50,15 +50,12 @@ const (
 // event is a pending mapping change. The callback is executed on the worker
 // goroutine, keeping the producer's NRI hot path non-blocking.
 type event struct {
-	kind          kind
-	adapt         adapter     // upsert
-	syncAdapt     syncAdapter // replace
-	containerID   string      // remove
-	fromReconnect bool        // replace: came from an NRI Synchronize (reconnect)
-	// snapshotHasNoContainers: the NRI Synchronize listed no containers at all,
-	// fractional or not. A snapshot with containers but no fractional ones is
-	// not this case and still runs Replace.
-	snapshotHasNoContainers bool
+	kind                    kind
+	adapt                   adapter     // upsert
+	syncAdapt               syncAdapter // replace
+	containerID             string      // remove
+	fromReconnect           bool        // replace: came from an NRI Synchronize (reconnect)
+	snapshotHasNoContainers bool        // replace: the NRI snapshot listed no containers at all
 }
 
 // Options configures a Processor.
@@ -119,18 +116,10 @@ func (p *Processor) Delete(containerID string) {
 // container set. Returns immediately; drops the event if the queue is full
 // rather than blocking the NRI callback.
 //
-// snapshotHasNoContainers reports whether the NRI snapshot listed no containers
-// at all, before adapt drops the ones that carry no fractional GPU. On a
-// reconnect with such a snapshot the Replace is skipped: containerd restarted
-// and has not yet replayed existing containers (observed in k3s/k3d). Pruning
-// would wipe all mapping files and cause a metric gap for every running
-// workload; skipping preserves attribution across the reconnect window. A
-// subsequent non-empty Synchronize, or individual Upsert/Delete events, will
-// reconcile the directory.
-//
-// A snapshot that has containers but none of them fractional is a real state,
-// not a replay gap: mappings recorded for containers that disappeared while the
-// plugin was down must be pruned, or the metrics sidecar keeps reporting them.
+// When snapshotHasNoContainers is true, containerd has not replayed its
+// containers yet, so Replace is skipped to keep the existing mapping files.
+// A snapshot with containers but no fractional ones still runs Replace, which
+// prunes mappings of containers that are gone.
 func (p *Processor) Synchronize(adapt func() []store.ContainerInfo, snapshotHasNoContainers bool) {
 	p.enqueue(item{event: event{
 		kind: replace, syncAdapt: adapt, fromReconnect: true, snapshotHasNoContainers: snapshotHasNoContainers,
@@ -194,11 +183,11 @@ func (p *Processor) apply(ev event) {
 			p.log.Info("removed container from metrics mapping", "containerID", ev.containerID)
 		}
 	case replace:
-		infos := ev.syncAdapt()
 		if ev.fromReconnect && ev.snapshotHasNoContainers {
 			p.log.Debug("NRI Synchronize: skipping empty reconnect sync to preserve existing mapping files")
 			return
 		}
+		infos := ev.syncAdapt()
 		p.writer.Replace(infos)
 		if logEnabled {
 			for _, info := range infos {
