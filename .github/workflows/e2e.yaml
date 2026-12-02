@@ -229,7 +229,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # The upgrade check exercises the chart's hooks and the operator's
-      # adopt-config/delete-configs subcommands against a release created by the
+      # delete-configs subcommand against a release created by the
       # last published chart, so the chart, the operator and the check itself are
       # relevant. Same exit-0-when-irrelevant pattern as the other jobs.
       - name: Detect e2e-relevant changes
@@ -285,7 +285,6 @@ jobs:
           kubectl get gpufractioningconfig default -o yaml || true
           kubectl -n gpu-fractioning get daemonsets,jobs -o wide || true
           kubectl -n gpu-fractioning describe pods || true
-          kubectl -n gpu-fractioning logs -l app.kubernetes.io/component=config-adopter --tail=100 || true
           kubectl -n gpu-fractioning logs -l app.kubernetes.io/component=config-cleanup --tail=100 || true
           kubectl -n gpu-fractioning logs deploy/gso-gpu-fractioning --tail=200 || true
 

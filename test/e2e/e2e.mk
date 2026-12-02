@@ -188,8 +188,9 @@ test-e2e-fractiond:
 	cd test/e2e && E2E_OPERATOR_NAMESPACE=$(E2E_OPERATOR_NAMESPACE) E2E_GPU_NODE_COUNT=$(E2E_GPU_WORKER_NODES) E2E_GPU_COUNT_PER_NODE=2 go test -tags e2e -v -timeout 20m ./tests/fractiond/...
 
 # test-e2e-upgrade installs the last published chart, which created the default
-# GpuFractioningConfig as a post-install hook, upgrades it to this checkout
-# through e2e-deploy and checks the CR and the DaemonSets it owns survived in
+# GpuFractioningConfig as a post-install hook, labels and annotates the CR for
+# the release (the README's one-time step), upgrades it to this checkout through
+# e2e-deploy and checks the CR and the DaemonSets it owns survived in
 # place (same UIDs, owned by the release), then uninstalls and checks they are
 # gone. Needs an e2e cluster (make e2e-cluster-up) and no release installed yet.
 test-e2e-upgrade:

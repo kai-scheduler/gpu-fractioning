@@ -198,7 +198,8 @@ live under `k8s/`; deployment is not a Go package — it's `helm` (see
 ## Upgrade check
 
 `make test-e2e-upgrade` installs the last published chart (`E2E_PREVIOUS_CHART_VERSION`,
-default `0.1.8`), upgrades it to the checkout through `e2e-deploy`, and checks that the
+default `0.1.8`), gives the CR the ownership metadata described in the main README's
+Upgrading section, upgrades it to the checkout through `e2e-deploy`, and checks that the
 `default` `GpuFractioningConfig` and the DaemonSets it owns kept their UIDs and that the
 CR is now owned by the release; it then uninstalls and checks both are gone. It needs a
 fresh e2e cluster with no release installed, and is run by the `upgrade` job in

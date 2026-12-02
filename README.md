@@ -208,7 +208,10 @@ helm upgrade gpu-fractioning \
 
 The `GpuFractioningConfig` CRD ships in the chart's `crds/` directory, so Helm installs it on a fresh install, skips it if it is already present, and leaves it in place on `helm uninstall` — existing `GpuFractioningConfig` data survives an uninstall, and a reinstall does not fail on the existing CRD.
 
-Releases up to 0.1.8 created the `default` `GpuFractioningConfig` as a `post-install` hook, which Helm neither stamps with its ownership metadata nor records in the release. The first `helm upgrade` to a chart that manages the CR as a release resource would refuse to import it (`exists and cannot be imported into the current release`), so a `pre-upgrade` hook Job (`config-adopter`, the operator image's `adopt-config` subcommand) first labels it `app.kubernetes.io/managed-by=Helm` and annotates it with `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace`. The CR keeps its UID and the DaemonSets it owns stay as they are. With `configAdopter.enabled=false`, do the same by hand once before upgrading:
+Releases up to 0.1.8 created the `default` `GpuFractioningConfig` as a `post-install` hook, which Helm neither stamps with its ownership metadata nor records in the release. The first `helm upgrade` from such a release refuses to import it (`exists and cannot be imported into the current release`), and Helm runs that check before any `pre-upgrade` hook, so the chart cannot fix it for you. Do one of these once, for that first upgrade only:
+
+- Helm 3.17 or later: add `--take-ownership` to the `helm upgrade` command.
+- Any Helm version: give the CR the ownership metadata by hand before upgrading (replace the release name and namespace with yours):
 
 ```sh
 kubectl label gpufractioningconfig default app.kubernetes.io/managed-by=Helm --overwrite
@@ -216,6 +219,8 @@ kubectl annotate gpufractioningconfig default \
   meta.helm.sh/release-name=gpu-fractioning meta.helm.sh/release-namespace=gpu-fractioning \
   helm.sh/hook- helm.sh/hook-weight- --overwrite
 ```
+
+Either way the CR keeps its UID and the DaemonSets it owns stay as they are.
 
 `helm uninstall` runs a `pre-delete` hook Job (`config-cleanup`, the operator image's `delete-configs` subcommand) that deletes the `GpuFractioningConfig` objects and waits for the operator to finish its node cleanup, so the node daemons go away with the release. Helm itself deletes custom resources after the operator Deployment, which would leave the CR waiting on a finalizer nobody removes. Set `configCleanup.enabled=false` to skip the Job if you delete the objects yourself first, while the operator is still running. The Job waits `configCleanup.timeout` (3m) for the operator, below Helm's own 5m hook timeout so its error is the one you see; `helm uninstall --no-hooks` skips the Job and leaves the CR stuck on its finalizer, which you can clear by hand with `kubectl patch gpufractioningconfig default --type=merge -p '{"metadata":{"finalizers":null}}'` at the cost of the node cleanup.
 

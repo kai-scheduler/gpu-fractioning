@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Upgrade check for the chart. Installs the last published chart, which created
-# the default GpuFractioningConfig as a post-install hook, upgrades it to this
-# checkout through the same skaffold + helm flow the other suites use, and checks
-# the CR and the DaemonSets it owns survived in place. Then uninstalls and checks
-# they are gone. Run through `make test-e2e-upgrade` against an e2e cluster.
+# the default GpuFractioningConfig as a post-install hook, gives the CR the
+# ownership metadata the README's Upgrading section documents, upgrades it to
+# this checkout through the same skaffold + helm flow the other suites use, and
+# checks the CR and the DaemonSets it owns survived in place. Then uninstalls and
+# checks they are gone. Run through `make test-e2e-upgrade` against an e2e cluster.
 set -euo pipefail
 
 : "${E2E_KUBECONFIG:?set E2E_KUBECONFIG (make e2e-cluster-up writes it)}"
@@ -50,6 +51,13 @@ uid_before=$(cr_uid)
 daemonsets_before=$(daemonset_uids)
 log "before upgrade: CR uid $uid_before, hook annotation '$(cr_annotation 'helm\.sh/hook')'"
 echo "$daemonsets_before"
+
+# The documented one-time step: Helm checks ownership before pre-upgrade hooks.
+log "labelling and annotating the CR for release $release"
+kubectl label gpufractioningconfig default app.kubernetes.io/managed-by=Helm --overwrite
+kubectl annotate gpufractioningconfig default \
+  meta.helm.sh/release-name="$release" meta.helm.sh/release-namespace="$ns" \
+  helm.sh/hook- helm.sh/hook-weight- --overwrite
 
 log "upgrading release $release to this checkout"
 "${MAKE:-make}" e2e-deploy
