@@ -340,6 +340,15 @@ func TestCreateContainerRequestsAssignedGPUAsCDIDevice(t *testing.T) {
 			devices:   "all",
 			wantNoCDI: true,
 		},
+		{
+			// What KAI Scheduler writes when the NVIDIA device plugin runs in
+			// CDI mode, which is every cluster where this path is on.
+			// Qualifying it again named a device no runtime can resolve, and
+			// the container failed to create.
+			name:    "a device the scheduler already qualified",
+			devices: injection.CDIKindDevicePlugin + "=GPU-abc123",
+			wantCDI: []string{injection.CDIKindDevicePlugin + "=GPU-abc123"},
+		},
 	}
 
 	for _, tt := range tests {

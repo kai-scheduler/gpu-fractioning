@@ -156,6 +156,8 @@ k8s.device-plugin.nvidia.com/gpu=<uuid>
 
 That is the kind the device plugin itself publishes, named per GPU UUID, and unlike the management device it is not namespace-gated — a workload namespace must *not* be added to the allowlist above. fractiond keeps injecting `NVIDIA_VISIBLE_DEVICES` as well, so a single build serves both modes. Ordinary pods requesting `nvidia.com/gpu` are unaffected either way.
 
+The scheduler may name the assignment as a CDI device itself — KAI Scheduler does so whenever the NVIDIA device plugin runs in CDI mode — in which case fractiond requests it as it stands rather than qualifying it again.
+
 ## Install
 
 The operator and its Helm chart are published as OCI artifacts to GitHub Container Registry.

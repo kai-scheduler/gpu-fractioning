@@ -166,7 +166,11 @@ func ParseGPUMemoryAnnotations(annotations map[string]string, containerName, pre
 // "<prefix><containerName>.gpus.devices" (e.g.
 // "nvidia.com/container.trainer.gpus.devices") — trimmed of surrounding
 // whitespace. The value is a comma-separated list of NVIDIA GPU UUIDs (or
-// indices), e.g. "GPU-abc123,GPU-def456". A fractional container does not request
+// indices), e.g. "GPU-abc123,GPU-def456", each of which the scheduler may
+// instead name as a CDI device, e.g.
+// "k8s.device-plugin.nvidia.com/gpu=GPU-abc123" — KAI Scheduler does so
+// whenever the NVIDIA device plugin runs in CDI mode. Both spellings reach
+// here. A fractional container does not request
 // the nvidia.com/gpu resource, so the NVIDIA device plugin never injects
 // NVIDIA_VISIBLE_DEVICES; fractiond reads this annotation and injects it (as
 // injection.EnvVisibleDevices) so the container sees exactly the GPU the
