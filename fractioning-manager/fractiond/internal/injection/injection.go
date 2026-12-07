@@ -80,11 +80,11 @@ func CDIDeviceNames(visibleDevices string) []string {
 		if cdiNonDeviceValues[device] {
 			continue
 		}
-		if strings.HasPrefix(device, CDIKindDevicePlugin+"=") {
-			names = append(names, device)
-			continue
+		// The scheduler may have qualified it already.
+		if !strings.HasPrefix(device, CDIKindDevicePlugin+"=") {
+			device = CDIKindDevicePlugin + "=" + device
 		}
-		names = append(names, CDIKindDevicePlugin+"="+device)
+		names = append(names, device)
 	}
 
 	return names
