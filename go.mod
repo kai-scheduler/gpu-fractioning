@@ -3,7 +3,7 @@ module github.com/kai-scheduler/gpu-fractioning
 go 1.26.11
 
 require (
-	github.com/NVIDIA/go-nvml v0.13.4-1
+	github.com/NVIDIA/go-nvml v0.13.5-0
 	github.com/containerd/nri v0.12.5
 	github.com/kai-scheduler/gpu-fractioning/pkg v0.0.0
 	google.golang.org/grpc v1.85.0
