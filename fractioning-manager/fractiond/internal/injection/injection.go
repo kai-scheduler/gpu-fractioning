@@ -62,8 +62,8 @@ var cdiNonDeviceValues = map[string]bool{"all": true, "void": true, "none": true
 // individually: "GPU-a,GPU-b" becomes two names, not one name holding a list.
 // Values that name no device ("all", "void", "none") are dropped.
 //
-// An element that already names a CDI device is kept as it stands. KAI
-// Scheduler writes that form whenever the NVIDIA device plugin runs in CDI
+// An element already qualified with CDIKindDevicePlugin is kept as it stands.
+// KAI Scheduler writes that form whenever the NVIDIA device plugin runs in CDI
 // mode, and qualifying it a second time produced "<kind>=<kind>=<uuid>", which
 // no runtime can resolve.
 //
@@ -80,7 +80,7 @@ func CDIDeviceNames(visibleDevices string) []string {
 		if cdiNonDeviceValues[device] {
 			continue
 		}
-		if isQualifiedCDIName(device) {
+		if strings.HasPrefix(device, CDIKindDevicePlugin+"=") {
 			names = append(names, device)
 			continue
 		}
@@ -88,14 +88,6 @@ func CDIDeviceNames(visibleDevices string) []string {
 	}
 
 	return names
-}
-
-// isQualifiedCDIName reports whether a device assignment already names a CDI
-// device, "<vendor>/<class>=<name>". The vendor's slash is what tells it apart
-// from a bare device id: a GPU UUID, an index and a PCI address have none.
-func isQualifiedCDIName(device string) bool {
-	kind, _, found := strings.Cut(device, "=")
-	return found && strings.Contains(kind, "/")
 }
 
 // AllEnvKeys lists every env-var key the create hook may inject. Consumers that

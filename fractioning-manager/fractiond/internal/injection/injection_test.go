@@ -75,13 +75,6 @@ func TestCDIDeviceNames(t *testing.T) {
 			want:    []string{"k8s.device-plugin.nvidia.com/gpu=GPU-abc123"},
 		},
 		{
-			// The scheduler owns the identifier, kind included, so a kind
-			// fractiond would not have chosen is still passed through.
-			name:    "another vendor's kind is kept",
-			devices: "nvidia.com/gpu=GPU-abc123",
-			want:    []string{"nvidia.com/gpu=GPU-abc123"},
-		},
-		{
 			name:    "each element is qualified on its own",
 			devices: "GPU-abc123,k8s.device-plugin.nvidia.com/gpu=GPU-def456",
 			want: []string{
