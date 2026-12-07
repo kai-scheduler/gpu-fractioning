@@ -62,6 +62,11 @@ var cdiNonDeviceValues = map[string]bool{"all": true, "void": true, "none": true
 // individually: "GPU-a,GPU-b" becomes two names, not one name holding a list.
 // Values that name no device ("all", "void", "none") are dropped.
 //
+// An element already qualified with CDIKindDevicePlugin is kept as it stands.
+// KAI Scheduler writes that form whenever the NVIDIA device plugin runs in CDI
+// mode, and qualifying it a second time produced "<kind>=<kind>=<uuid>", which
+// no runtime can resolve.
+//
 // Anything else is passed through as the device name. The device plugin names
 // its devices by UUID, so a GPU index or other spelling will not resolve and
 // the runtime will refuse to create the container. That is deliberate: a device
@@ -75,7 +80,11 @@ func CDIDeviceNames(visibleDevices string) []string {
 		if cdiNonDeviceValues[device] {
 			continue
 		}
-		names = append(names, CDIKindDevicePlugin+"="+device)
+		// The scheduler may have qualified it already.
+		if !strings.HasPrefix(device, CDIKindDevicePlugin+"=") {
+			device = CDIKindDevicePlugin + "=" + device
+		}
+		names = append(names, device)
 	}
 
 	return names

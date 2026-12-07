@@ -4,6 +4,7 @@
 package injection
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/kai-scheduler/gpu-fractioning/fractioning-manager/fractiond/internal/annotations"
@@ -50,6 +51,51 @@ func TestInjectedEnvNames(t *testing.T) {
 		if !found {
 			t.Errorf("AllEnvKeys contains unexpected key %q", key)
 		}
+	}
+}
+
+// gpus.devices is the scheduler's output, and KAI Scheduler spells it two ways:
+// bare GPU UUIDs, or CDI device names when the NVIDIA device plugin runs in CDI
+// mode. The qualified cases are literals rather than CDIKindDevicePlugin + "="
+// because the doubled name they guard against is also built from that constant.
+func TestCDIDeviceNames(t *testing.T) {
+	tests := []struct {
+		name    string
+		devices string
+		want    []string
+	}{
+		{
+			name:    "a bare UUID is qualified",
+			devices: "GPU-abc123",
+			want:    []string{"k8s.device-plugin.nvidia.com/gpu=GPU-abc123"},
+		},
+		{
+			name:    "an already qualified name is kept",
+			devices: "k8s.device-plugin.nvidia.com/gpu=GPU-abc123",
+			want:    []string{"k8s.device-plugin.nvidia.com/gpu=GPU-abc123"},
+		},
+		{
+			name:    "each element is qualified on its own",
+			devices: "GPU-abc123,k8s.device-plugin.nvidia.com/gpu=GPU-def456",
+			want: []string{
+				"k8s.device-plugin.nvidia.com/gpu=GPU-abc123",
+				"k8s.device-plugin.nvidia.com/gpu=GPU-def456",
+			},
+		},
+		{
+			name:    "values naming no device are dropped",
+			devices: "all",
+			want:    nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := CDIDeviceNames(tt.devices)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("CDIDeviceNames(%q) = %v, want %v", tt.devices, got, tt.want)
+			}
+		})
 	}
 }
 
