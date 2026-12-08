@@ -50,11 +50,12 @@ const (
 // event is a pending mapping change. The callback is executed on the worker
 // goroutine, keeping the producer's NRI hot path non-blocking.
 type event struct {
-	kind          kind
-	adapt         adapter     // upsert
-	syncAdapt     syncAdapter // replace
-	containerID   string      // remove
-	fromReconnect bool        // replace: came from an NRI Synchronize (reconnect); skip Replace when infos is empty
+	kind                    kind
+	adapt                   adapter     // upsert
+	syncAdapt               syncAdapter // replace
+	containerID             string      // remove
+	fromReconnect           bool        // replace: came from an NRI Synchronize (reconnect)
+	snapshotHasNoContainers bool        // replace: the NRI snapshot listed no containers at all
 }
 
 // Options configures a Processor.
@@ -115,17 +116,14 @@ func (p *Processor) Delete(containerID string) {
 // container set. Returns immediately; drops the event if the queue is full
 // rather than blocking the NRI callback.
 //
-// If the resulting container list is empty the Replace is skipped: an empty
-// Synchronize indicates containerd restarted and has not yet replayed existing
-// containers (observed in k3s/k3d). Pruning would wipe all mapping files and
-// cause a metric gap for every running workload; skipping preserves attribution
-// across the reconnect window. A subsequent non-empty Synchronize, or
-// individual Upsert/Delete events, will reconcile the directory.
-//
-// This is intentionally different from a non-reconnect Replace(nil): genuine
-// transitions to zero containers arrive via Delete events, not Synchronize.
-func (p *Processor) Synchronize(adapt func() []store.ContainerInfo) {
-	p.enqueue(item{event: event{kind: replace, syncAdapt: adapt, fromReconnect: true}})
+// When snapshotHasNoContainers is true, containerd has not replayed its
+// containers yet, so Replace is skipped to keep the existing mapping files.
+// A snapshot with containers but no fractional ones still runs Replace, which
+// prunes mappings of containers that are gone.
+func (p *Processor) Synchronize(adapt func() []store.ContainerInfo, snapshotHasNoContainers bool) {
+	p.enqueue(item{event: event{
+		kind: replace, syncAdapt: adapt, fromReconnect: true, snapshotHasNoContainers: snapshotHasNoContainers,
+	}})
 }
 
 // enqueue sends an item to the worker without blocking. If the queue is full the
@@ -185,11 +183,11 @@ func (p *Processor) apply(ev event) {
 			p.log.Info("removed container from metrics mapping", "containerID", ev.containerID)
 		}
 	case replace:
-		infos := ev.syncAdapt()
-		if ev.fromReconnect && len(infos) == 0 {
+		if ev.fromReconnect && ev.snapshotHasNoContainers {
 			p.log.Debug("NRI Synchronize: skipping empty reconnect sync to preserve existing mapping files")
 			return
 		}
+		infos := ev.syncAdapt()
 		p.writer.Replace(infos)
 		if logEnabled {
 			for _, info := range infos {
