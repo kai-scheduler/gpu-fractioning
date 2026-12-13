@@ -16,7 +16,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,6 +40,13 @@ const (
 	clusterServiceVersionPrefix = "gpu-operator"
 	// Matched as a substring: the certified operator publishes "NVIDIA Corporation".
 	gpuOperatorProviderSubstring = "NVIDIA"
+
+	// Smaller than the node and pod pages: CSV metadata carries alm-examples.
+	clusterServiceVersionPageSize = 100
+
+	// Set by OLM on its copies only, never the original, so excluding it
+	// cannot hide the CSV being looked for.
+	olmCopiedFromLabel = "olm.copiedFrom"
 
 	// minGPUDriverMajor is the minimum NVIDIA driver major version that supports
 	// the MPS memory and compute limit behavior gpu-fractioning depends on; mpsd
@@ -75,6 +84,8 @@ var clusterServiceVersionGVK = schema.GroupVersionKind{
 	Version: "v1alpha1",
 	Kind:    "ClusterServiceVersion",
 }
+
+var clusterServiceVersionListGVK = clusterServiceVersionGVK.GroupVersion().WithKind("ClusterServiceVersionList")
 
 // GpuOperatorDependencyChecker checks the NVIDIA GPU Operator ClusterPolicy.
 type GpuOperatorDependencyChecker struct {
@@ -318,20 +329,22 @@ func (c GpuDriverDependencyChecker) Check(ctx context.Context, nodeName string, 
 }
 
 func (c GpuOperatorDependencyChecker) clusterServiceVersionGPUOperatorVersion(ctx context.Context) (version string, found bool, err error) {
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(clusterServiceVersionGVK.GroupVersion().WithKind(clusterServiceVersionGVK.Kind + "List"))
-
-	if err := c.reader.List(ctx, list); err != nil {
-		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("failed to list ClusterServiceVersions: %w", err)
+	candidates, err := c.gpuOperatorClusterServiceVersionNames(ctx)
+	if err != nil {
+		return "", false, err
 	}
 
-	for _, csv := range list.Items {
-		if !strings.HasPrefix(csv.GetName(), clusterServiceVersionPrefix) {
-			continue
+	for _, name := range candidates {
+		csv := &unstructured.Unstructured{}
+		csv.SetGroupVersionKind(clusterServiceVersionGVK)
+		if err := c.reader.Get(ctx, name, csv); err != nil {
+			if apierrors.IsNotFound(err) {
+				// Uninstalled between the list and this read.
+				continue
+			}
+			return "", false, fmt.Errorf("failed to read ClusterServiceVersion %s: %w", name, err)
 		}
+
 		// The name prefix is not unique to NVIDIA, and another vendor's version
 		// says nothing about the operand versions this floor stands in for.
 		// Excluded only on a declared provider that is not NVIDIA: the field is
@@ -345,6 +358,45 @@ func (c GpuOperatorDependencyChecker) clusterServiceVersionGPUOperatorVersion(ct
 	}
 
 	return "", false, nil
+}
+
+// gpuOperatorClusterServiceVersionNames returns the CSVs whose name carries the
+// GPU Operator prefix, read as metadata so a cluster's worth of install
+// strategies is never decoded to find one version.
+func (c GpuOperatorDependencyChecker) gpuOperatorClusterServiceVersionNames(ctx context.Context) ([]types.NamespacedName, error) {
+	notCopied, err := labels.NewRequirement(olmCopiedFromLabel, selection.DoesNotExist, nil)
+	if err != nil {
+		return nil, fmt.Errorf("building ClusterServiceVersion selector: %w", err)
+	}
+	selector := client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*notCopied)}
+
+	var names []types.NamespacedName
+	var continueToken string
+	for {
+		clusterServiceVersionList := &metav1.PartialObjectMetadataList{}
+		clusterServiceVersionList.SetGroupVersionKind(clusterServiceVersionListGVK)
+
+		if err := c.reader.List(ctx, clusterServiceVersionList, selector,
+			client.Limit(clusterServiceVersionPageSize),
+			client.Continue(continueToken)); err != nil {
+			if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("failed to list ClusterServiceVersions: %w", err)
+		}
+
+		for i := range clusterServiceVersionList.Items {
+			csv := &clusterServiceVersionList.Items[i]
+			if strings.HasPrefix(csv.Name, clusterServiceVersionPrefix) {
+				names = append(names, types.NamespacedName{Namespace: csv.Namespace, Name: csv.Name})
+			}
+		}
+
+		if clusterServiceVersionList.Continue == "" {
+			return names, nil
+		}
+		continueToken = clusterServiceVersionList.Continue
+	}
 }
 
 func clusterPolicyReadinessFailureMessage(clusterPolicy *unstructured.Unstructured) string {

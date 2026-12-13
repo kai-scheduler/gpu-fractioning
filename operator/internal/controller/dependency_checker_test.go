@@ -6,6 +6,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -661,7 +664,7 @@ func (clusterServiceVersionErrorReader) Get(context.Context, types.NamespacedNam
 }
 
 func (clusterServiceVersionErrorReader) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
-	if list.GetObjectKind().GroupVersionKind().Kind == clusterServiceVersionGVK.Kind+"List" {
+	if list.GetObjectKind().GroupVersionKind() == clusterServiceVersionListGVK {
 		return apierrors.NewForbidden(
 			schema.GroupResource{Group: clusterServiceVersionGVK.Group, Resource: "clusterserviceversions"},
 			"", errors.New("not authorized"))
@@ -906,7 +909,7 @@ func newDependencyScheme() *runtime.Scheme {
 	scheme.AddKnownTypeWithName(clusterPolicyGVK, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(clusterPolicyGVK.GroupVersion().WithKind(clusterPolicyGVK.Kind+"List"), &unstructured.UnstructuredList{})
 	scheme.AddKnownTypeWithName(clusterServiceVersionGVK, &unstructured.Unstructured{})
-	scheme.AddKnownTypeWithName(clusterServiceVersionGVK.GroupVersion().WithKind(clusterServiceVersionGVK.Kind+"List"), &unstructured.UnstructuredList{})
+	scheme.AddKnownTypeWithName(clusterServiceVersionListGVK, &unstructured.UnstructuredList{})
 	return scheme
 }
 
@@ -976,4 +979,166 @@ func clusterPolicyStatus(state, readyStatus, errorStatus, message string) map[st
 			},
 		},
 	}
+}
+
+// Reading every CSV as an object to find one version pushed the controller past
+// its memory limit.
+func TestClusterServiceVersionGPUOperatorVersion_ReadsOnlyCandidates(t *testing.T) {
+	reader := &pagingCSVReader{
+		pageSize: clusterServiceVersionPageSize,
+		items: append(
+			csvRefsNamed("unrelated-operator.v1.0.0", 250),
+			types.NamespacedName{Namespace: "openshift-operators", Name: "gpu-operator-certified.v26.7.2"},
+		),
+		versions: map[string]string{"gpu-operator-certified.v26.7.2": "26.7.2"},
+	}
+
+	version, found, err := NewGpuOperatorDependencyChecker(reader, false, testCheckerNamespace).
+		clusterServiceVersionGPUOperatorVersion(context.Background())
+	if err != nil {
+		t.Fatalf("clusterServiceVersionGPUOperatorVersion returned error: %v", err)
+	}
+	if !found || version != "26.7.2" {
+		t.Fatalf("version = %q, found = %v, expected %q and true", version, found, "26.7.2")
+	}
+
+	if reader.objectLists > 0 {
+		t.Errorf("listed ClusterServiceVersions as objects %d times, expected metadata lists only", reader.objectLists)
+	}
+	// 251 CSVs over pages of 100.
+	if reader.metadataLists != 3 {
+		t.Errorf("metadata lists = %d, expected 3 pages", reader.metadataLists)
+	}
+	// Only the one name-matching CSV is worth reading in full.
+	if reader.gets != 1 {
+		t.Errorf("full reads = %d, expected 1", reader.gets)
+	}
+}
+
+// OLM labels every copy it makes, never the original.
+func TestClusterServiceVersionGPUOperatorVersion_ExcludesOLMCopies(t *testing.T) {
+	original := clusterServiceVersionObject("gpu-operator-certified.v26.7.2", "26.7.2")
+	// A real copy carries its source's spec; this one differs so the
+	// assertion can tell which of the two was read.
+	copied := clusterServiceVersionObject("gpu-operator-certified.v26.3.3", "26.3.3")
+	// Sorts ahead of the original, so this cannot pass on list order alone.
+	copied.SetNamespace("aaa-tenant-namespace")
+	copied.SetLabels(map[string]string{olmCopiedFromLabel: "openshift-operators"})
+
+	reader := fake.NewClientBuilder().
+		WithScheme(newDependencyScheme()).
+		WithObjects(copied, original).
+		Build()
+
+	version, found, err := NewGpuOperatorDependencyChecker(reader, false, testCheckerNamespace).
+		clusterServiceVersionGPUOperatorVersion(context.Background())
+	if err != nil {
+		t.Fatalf("clusterServiceVersionGPUOperatorVersion returned error: %v", err)
+	}
+	if !found || version != "26.7.2" {
+		t.Fatalf("version = %q, found = %v, expected the original CSV's %q", version, found, "26.7.2")
+	}
+}
+
+// A CSV can be uninstalled between the metadata list and the read of it.
+func TestClusterServiceVersionGPUOperatorVersion_CandidateDeletedMidRead(t *testing.T) {
+	reader := &pagingCSVReader{
+		pageSize: clusterServiceVersionPageSize,
+		items: []types.NamespacedName{
+			{Namespace: "openshift-operators", Name: "gpu-operator-certified.v26.7.2"},
+			{Namespace: "openshift-operators", Name: "gpu-operator-stand-in.v26.7.3"},
+		},
+		// The first candidate is absent from versions, so its read 404s.
+		versions: map[string]string{"gpu-operator-stand-in.v26.7.3": "26.7.3"},
+	}
+
+	version, found, err := NewGpuOperatorDependencyChecker(reader, false, testCheckerNamespace).
+		clusterServiceVersionGPUOperatorVersion(context.Background())
+	if err != nil {
+		t.Fatalf("clusterServiceVersionGPUOperatorVersion returned error: %v", err)
+	}
+	if !found || version != "26.7.3" {
+		t.Fatalf("version = %q, found = %v, expected %q and true", version, found, "26.7.3")
+	}
+}
+
+func csvRefsNamed(prefix string, count int) []types.NamespacedName {
+	refs := make([]types.NamespacedName, 0, count)
+	for i := range count {
+		refs = append(refs, types.NamespacedName{
+			Namespace: fmt.Sprintf("tenant-%d", i),
+			Name:      prefix,
+		})
+	}
+	return refs
+}
+
+// pagingCSVReader pages its results and counts how the CSVs were read. The
+// controller-runtime fake client ignores Limit, so the paging loop would go
+// untested against it.
+type pagingCSVReader struct {
+	items    []types.NamespacedName
+	versions map[string]string
+	pageSize int
+
+	metadataLists int
+	objectLists   int
+	gets          int
+}
+
+func (r *pagingCSVReader) Get(_ context.Context, key types.NamespacedName, obj client.Object, _ ...client.GetOption) error {
+	r.gets++
+	version, ok := r.versions[key.Name]
+	if !ok {
+		return apierrors.NewNotFound(schema.GroupResource{Group: clusterServiceVersionGVK.Group, Resource: "clusterserviceversions"}, key.Name)
+	}
+	csv, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return fmt.Errorf("unexpected object type %T", obj)
+	}
+	csv.Object["spec"] = map[string]any{
+		"version":  version,
+		"provider": map[string]any{"name": "NVIDIA Corporation"},
+	}
+	return nil
+}
+
+func (r *pagingCSVReader) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	metadata, ok := list.(*metav1.PartialObjectMetadataList)
+	if !ok {
+		r.objectLists++
+		return nil
+	}
+	r.metadataLists++
+
+	var listOpts client.ListOptions
+	listOpts.ApplyOptions(opts)
+	if listOpts.Limit != int64(r.pageSize) {
+		return fmt.Errorf("Limit = %d, expected the list to be paged at %d", listOpts.Limit, r.pageSize)
+	}
+	if listOpts.LabelSelector == nil || listOpts.LabelSelector.Matches(labels.Set{olmCopiedFromLabel: "openshift-operators"}) {
+		return fmt.Errorf("selector %v does not exclude OLM's copies", listOpts.LabelSelector)
+	}
+
+	start := 0
+	if listOpts.Continue != "" {
+		parsed, err := strconv.Atoi(listOpts.Continue)
+		if err != nil {
+			return fmt.Errorf("bad continue token %q: %w", listOpts.Continue, err)
+		}
+		start = parsed
+	}
+	end := min(start+r.pageSize, len(r.items))
+
+	for _, item := range r.items[start:end] {
+		entry := metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{Name: item.Name, Namespace: item.Namespace},
+		}
+		entry.SetGroupVersionKind(clusterServiceVersionGVK)
+		metadata.Items = append(metadata.Items, entry)
+	}
+	if end < len(r.items) {
+		metadata.Continue = strconv.Itoa(end)
+	}
+	return nil
 }
