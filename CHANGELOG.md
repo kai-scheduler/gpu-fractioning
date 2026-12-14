@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `mpsd.resources`, overrides the mpsd container's requests and limits key by
   key. A request or limit left unset keeps the operator's default, so raising
   only `limits.memory` leaves the scheduling footprint unchanged.
+- fractiond enforces GPU memory on AMD GPUs with `--gpu-vendor=amd` (`GPU_VENDOR=amd`, any case). The limit
+  annotation becomes a limit of the Linux dmem cgroup controller (Linux 6.15+, `amdgpu`): it is written as
+  `dmem.max` for each GPU named by PCI address in `gpus.devices`, on the container's cgroup through NRI. fractiond
+  reads the host's `dmem.capacity` (`--dmem-capacity-file`) to be ready only on nodes whose GPU VRAM is a dmem
+  region (re-checked every 30 s until it is, so a node whose `amdgpu` binds late becomes ready), and to refuse a container whose GPU has none with a clear error (or start it uncapped with
+  `--fail-open`). Retroactive enforcement sets the missing `dmem.max` in place on containers created while
+  fractiond was down, best-effort: a container it cannot update keeps running without the cap. `sm-sharing` is rejected for AMD GPUs. The operator does not deploy fractiond on AMD GPU
+  nodes yet; [docs/amd](docs/amd/README.md) covers the requirements, a DaemonSet to run, how to check a limit, the
+  limits of the cap, and troubleshooting.
 - OpenShift is now supported by a plain `helm install`, with no platform flag.
   The chart detects it by the presence of the `security.openshift.io/v1` API
   group, then creates a `SecurityContextConstraints` and grants `use` of it to
@@ -168,6 +177,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   overlap. An assignment that already names a CDI device is now requested as it
   stands, kind included; a bare UUID is qualified as before. Regression in
   v0.1.7.
+- mpsd no longer tries to start the MPS control daemon on a node whose NVIDIA
+  driver is older than r615. The `-p 3` and `-a` flags it passes belong to the
+  MPS v3 interface, and a pre-r615 `nvidia-cuda-mps-control` rejects them with
+  its usage text and exit code 0, which the supervisor retried five times as an
+  unexpected clean exit before the pod went into `CrashLoopBackOff` with the
+  cause buried under the help output. mpsd already reads the driver major via
+  NVML before starting MPS; it now checks it against the same minimum the
+  operator's dependency check uses and exits with a message naming the driver
+  and the minimum. The operator still reports the node as
+  `GPUDriverVersionUnsupported`.
 - The mpsd container's default memory limit is raised from 256Mi to 1Gi. The
   MPS control daemon's memory is mostly driver host allocations charged to the
   pod's cgroup and grows with the number of GPUs on the node, so on a 4-GPU
