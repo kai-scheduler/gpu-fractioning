@@ -449,7 +449,7 @@ golang.org/x/mod
     License:      LICENSE [text 911f8f578293]
 
 golang.org/x/net
-    Version:      v0.62.0
+    Version:      v0.64.0
     Source:       https://cs.opensource.google/go/x/net
     Linked into:  fractiond, mpsd, operator
     License:      LICENSE [text 911f8f578293]
@@ -461,25 +461,25 @@ golang.org/x/oauth2
     License:      LICENSE [text 911f8f578293]
 
 golang.org/x/sync
-    Version:      v0.24.0
+    Version:      v0.25.0
     Source:       https://cs.opensource.google/go/x/sync
     Linked into:  operator
     License:      LICENSE [text 911f8f578293]
 
 golang.org/x/sys
-    Version:      v0.49.0
+    Version:      v0.50.0
     Source:       https://cs.opensource.google/go/x/sys
     Linked into:  fractiond, metricsd, mpsd, operator
     License:      LICENSE [text 911f8f578293]
 
 golang.org/x/term
-    Version:      v0.47.0
+    Version:      v0.48.0
     Source:       https://cs.opensource.google/go/x/term
     Linked into:  mpsd, operator
     License:      LICENSE [text 911f8f578293]
 
 golang.org/x/text
-    Version:      v0.43.0
+    Version:      v0.44.0
     Source:       https://cs.opensource.google/go/x/text
     Linked into:  fractiond, mpsd, operator
     License:      LICENSE [text 911f8f578293]
@@ -1097,12 +1097,12 @@ text c71d239df917 — applies to:
 text 911f8f578293 — applies to:
     golang.org/x/exp@v0.0.0-20260410095643-746e56fc9e2f (LICENSE)
     golang.org/x/mod@v0.43.0 (LICENSE)
-    golang.org/x/net@v0.62.0 (LICENSE)
+    golang.org/x/net@v0.64.0 (LICENSE)
     golang.org/x/oauth2@v0.38.0 (LICENSE)
-    golang.org/x/sync@v0.24.0 (LICENSE)
-    golang.org/x/sys@v0.49.0 (LICENSE)
-    golang.org/x/term@v0.47.0 (LICENSE)
-    golang.org/x/text@v0.43.0 (LICENSE)
+    golang.org/x/sync@v0.25.0 (LICENSE)
+    golang.org/x/sys@v0.50.0 (LICENSE)
+    golang.org/x/term@v0.48.0 (LICENSE)
+    golang.org/x/text@v0.44.0 (LICENSE)
     golang.org/x/time@v0.15.0 (LICENSE)
 ------------------------------------------------------------------------------
 
