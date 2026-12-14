@@ -1,6 +1,6 @@
 module github.com/kai-scheduler/gpu-fractioning/fractioning-manager/metricsd
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/NVIDIA/go-nvml v0.13.3-1
