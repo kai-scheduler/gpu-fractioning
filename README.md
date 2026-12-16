@@ -176,6 +176,8 @@ kubectl -n gpu-fractioning get pods
 kubectl get gpufractioningconfig default -o yaml   # check .status.conditions → Ready
 ```
 
+If the rollout does not become `Ready`, or something fails later, see [Troubleshooting](docs/troubleshooting.md).
+
 Common chart values (see [`operator/charts/values.yaml`](operator/charts/values.yaml) for the full list):
 
 | Value | Default | Purpose |
