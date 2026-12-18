@@ -5,6 +5,7 @@ package annotations
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -238,10 +239,14 @@ func quantityToMemoryMiB(value string) (int64, error) {
 		return 0, fmt.Errorf("invalid quantity %q: %w", value, err)
 	}
 
-	bytes := qty.Value()
-	if bytes < 0 {
+	if qty.Sign() < 0 {
 		return 0, fmt.Errorf("negative quantity: %s", value)
 	}
+	// Value wraps around for quantities that do not fit in an int64.
+	if qty.CmpInt64(math.MaxInt64) > 0 {
+		return 0, fmt.Errorf("quantity %q is too large (at most %d bytes)", value, int64(math.MaxInt64))
+	}
+	bytes := qty.Value()
 	if bytes < minMemoryBytes {
 		return 0, fmt.Errorf("quantity %q resolves to %d bytes, minimum is 1 MiB", value, bytes)
 	}
