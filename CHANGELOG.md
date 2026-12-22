@@ -130,6 +130,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Releases from this point on also tag the Helm chart without the `v` prefix,
   so semver ranges such as `--version "~0.1.0"` resolve. Earlier releases are
   not backfilled.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) covers common install
+  and runtime problems: for each, the symptom, the cause, a `kubectl` check and
+  the fix. It is linked from the README's Install section.
 
 ### Changed
 - The `Ready` condition message on `GpuFractioningConfig` now says how many nodes
