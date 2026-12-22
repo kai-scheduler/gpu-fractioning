@@ -86,7 +86,7 @@ func (c GPUMemoryConfig) IsEmpty() bool {
 //     (NVIDIA_GPU_MEMORY_LIMIT) is enforced at the requested size instead of
 //     being unbounded.
 //   - limit only: the request defaults to the limit, so the requested size
-//     (NVIDIA_GPU_MEMORY_REQUEST, used for metrics/fraction accounting) is
+//     (NVIDIA_GPU_MEMORY_REQUEST, the soft limit on NVIDIA GPUs) is
 //     populated.
 //
 // A config with neither set (IsEmpty) is returned unchanged.

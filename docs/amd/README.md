@@ -28,7 +28,7 @@ NRI (`linux.resources.unified`):
 | Annotation | Written as | Effect |
 | --- | --- | --- |
 | `<prefix><name>.gpu-memory.limit` | `dmem.max` | allocations past it fail (`hipErrorOutOfMemory`) |
-| `<prefix><name>.gpu-memory.request` | nothing | used for accounting only, as on NVIDIA GPUs |
+| `<prefix><name>.gpu-memory.request` | nothing | used for accounting only (on NVIDIA GPUs it is also the soft limit) |
 | `<prefix><name>.gpus.devices` | which regions | the GPUs' PCI addresses; the limit applies to each |
 
 As on NVIDIA GPUs, a missing limit defaults to the request. For a container named
@@ -62,7 +62,7 @@ VRAM is a dmem region before it asks for a limit.
 | | NVIDIA GPUs | AMD GPUs |
 | --- | --- | --- |
 | Memory limit | `NVIDIA_GPU_MEMORY_LIMIT`, enforced by the driver | `dmem.max` on VRAM, enforced by the kernel |
-| Memory request | for accounting | for accounting |
+| Memory request | `NVIDIA_GPU_MEMORY_REQUEST`, the soft limit: memory above it is borrowed | for accounting |
 | Limit seen by the process | the GPU reports the limit | the GPU reports its whole memory (`hipMemGetInfo`); see below |
 | Compute sharing | time-slicing or `sm-sharing` (MPS) | time-slicing only; `sm-sharing` is rejected |
 | Device assignment | `gpus.devices` → `NVIDIA_VISIBLE_DEVICES` (and CDI) | `gpus.devices` names the GPUs to limit; the GPU reaches the container through AMD's device plugin or the scheduler's own device injection |

@@ -280,7 +280,7 @@ spec:
 
 - The container name in the annotation key selects which container the limits apply to; a pod may carry annotations for several containers.
 - **Both `request` and `limit` are optional**, but at least one must be present for the container to be treated as a shared-GPU container. If only one is set, the other defaults to it — so a request-only container is capped at its request rather than left unbounded, and a limit-only container gets its request populated for accounting.
-- **limit** is the hard memory cap the driver enforces. **request** is the workload's declared share; the GPU fraction used to normalize SM-utilization metrics is derived from the limit, falling back to the request.
+- **limit** is the hard memory cap the driver enforces. **request** is the workload's declared share. On NVIDIA GPUs it is also the soft limit: memory above it is borrowed, and MPS can end the container when another container needs memory within its own request (see [MPS v3 Memory Partitioning](https://docs.nvidia.com/deploy/mps/latest/mpsv3-memory-partitioning.html#mps-pressure-handling-and-eviction)). The GPU fraction used to normalize SM-utilization metrics is derived from the limit, falling back to the request.
 - Values are Kubernetes quantities (`8Gi`, `512Mi`, `1G`, …) and must resolve to at least 1 MiB. fractiond normalizes them to the integer MiB values consumed by NVIDIA memory env vars (`1000Mi` -> `1000`, `1000M` -> `954`). A malformed value fails container creation unless fractiond is running fail-open.
 - The GPU **device assignment** (`nvidia.com/container.<name>.gpus.devices`) is set by the scheduler (KAI Scheduler); fractiond injects `NVIDIA_VISIBLE_DEVICES` from it, and additionally requests it as a CDI device where the GPU Operator runs its NRI plugin — see [above](#running-the-gpu-operator-with-its-nri-plugin).
 
@@ -308,7 +308,7 @@ annotations, fractiond has the runtime write on the container's cgroup:
 | Annotation | cgroup file | Effect |
 | --- | --- | --- |
 | `<prefix><name>.gpu-memory.limit` | `dmem.max` | the kernel refuses allocations past it (`hipErrorOutOfMemory`) |
-| `<prefix><name>.gpu-memory.request` | nothing | accounting only, as on NVIDIA GPUs |
+| `<prefix><name>.gpu-memory.request` | nothing | accounting only (on NVIDIA GPUs it is also the soft limit) |
 | `<prefix><name>.gpus.devices` | which regions | the GPUs' PCI addresses, e.g. `0000:03:00.0`; the limit applies to each |
 
 ```yaml
