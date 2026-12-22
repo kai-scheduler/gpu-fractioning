@@ -181,6 +181,31 @@ crdUpgrader:
       memory: 64Mi
       ephemeral-storage: 100Mi
 
+# configCleanup is the pre-delete hook Job that deletes the GpuFractioningConfig
+# objects before Helm removes the rest of the release. Helm deletes custom
+# resources last, after the operator Deployment, so without this the CR would
+# wait forever on a finalizer nobody removes and the node daemons it owns would
+# keep running.
+configCleanup:
+  # Disable only if you delete the GpuFractioningConfig objects yourself before
+  # `helm uninstall`, while the operator is still running.
+  enabled: true
+  # No retry: a second attempt cannot help when the operator is not running to
+  # clear the finalizer, and it would only outlast Helm's own wait.
+  backoffLimit: 0
+  # How long the Job waits for the operator to finish its node cleanup. Keep it
+  # below Helm's hook timeout (5m by default, `helm uninstall --timeout`), so the
+  # Job's own error reaches the log instead of a generic Helm timeout.
+  timeout: 3m
+  resources:
+    limits:
+      cpu: 500m
+      memory: 128Mi
+    requests:
+      cpu: 100m
+      memory: 64Mi
+      ephemeral-storage: 100Mi
+
 serviceAccount:
   create: true
   name: ""
