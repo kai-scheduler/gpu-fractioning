@@ -236,9 +236,21 @@ func (r *GpuFractioningConfigReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	// Patch gpu-fractioning.nvidia.com/Ready on each node. We only list pods
-	// when something is unhealthy or when transitioning back to healthy
-	// (to flip nodes from False→True). In steady state this is skipped entirely.
-	if needsRequeue || wasUnhealthy {
+	// when something is unhealthy, when transitioning back to healthy (to flip
+	// nodes from False→True), or when a targeted node lacks Ready=True. In
+	// steady state the last check reads the nodes and lists no pods. It waits
+	// out a driver upgrade, so that patching does not restore the condition
+	// evaluateDriverUpgrade removed from a node whose daemons have not drained.
+	needsRepair := false
+	if !needsRequeue && !wasUnhealthy && !upgrading {
+		var repairErr error
+		needsRepair, repairErr = r.nodeConditionsNeedRepair(ctx, &config)
+		if repairErr != nil {
+			log.Error(repairErr, "failed to check node conditions, will requeue")
+			needsRequeue = true
+		}
+	}
+	if needsRequeue || wasUnhealthy || needsRepair {
 		nodesUnhealthy, err := r.patchNodeConditions(ctx, r.Namespace)
 		if err != nil {
 			// In case it that prev state was unhealthy, but we failed to patch nodes, we want to requeue
@@ -307,6 +319,30 @@ func (r *GpuFractioningConfigReconciler) evaluateDriverUpgrade(ctx context.Conte
 		}
 	}
 	return len(nodeList.Items) > 0, errors.Join(errs...)
+}
+
+// nodeConditionsNeedRepair reports whether a node that spec.nodeSelector
+// targets, and that is not upgrading its GPU driver, lacks a
+// gpu-fractioning.nvidia.com/Ready=True condition. Once the CR is Ready the
+// reconcile skips patchNodeConditions, so a condition that a driver upgrade or a
+// CR delete removed would otherwise never be written again.
+func (r *GpuFractioningConfigReconciler) nodeConditionsNeedRepair(ctx context.Context, config *v1alpha1.GpuFractioningConfig) (bool, error) {
+	var nodeList corev1.NodeList
+	if err := r.APIReader.List(ctx, &nodeList, client.MatchingLabels(config.Spec.NodeSelector)); err != nil {
+		return false, fmt.Errorf("listing nodes for node condition repair: %w", err)
+	}
+	for i := range nodeList.Items {
+		node := &nodeList.Items[i]
+		// evaluateDriverUpgrade removes the condition from an upgrading node on
+		// purpose.
+		if state, ok := node.Labels[daemonmgr.DriverUpgradeStateLabel]; ok && state != daemonmgr.DriverUpgradeStateDone {
+			continue
+		}
+		if cond, found := daemonmgr.FindNodeCondition(node); !found || cond.Status != corev1.ConditionTrue {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // buildOptions resolves the BuildOptions shared by all daemons. DefaultImages
