@@ -709,6 +709,130 @@ var _ = Describe("GpuFractioningConfig Controller", func() {
 			Expect(gpuFractioningConditionOf("g9-node-b")).To(BeNil())
 		})
 
+		// healthyReconciler reconciles to Ready=True: the ClusterPolicy and the
+		// GPU Operator check report supported operands.
+		healthyReconciler := func() *GpuFractioningConfigReconciler {
+			r := NewGpuFractioningConfigReconciler(
+				k8sClient,
+				clusterPolicyAPIReader{
+					Reader: k8sClient,
+					policy: clusterPolicyWithOperands(supportedToolkitVersion, supportedDevicePluginVersion),
+				},
+				k8sClient.Scheme(), record.NewFakeRecorder(20),
+				namespace, map[string]daemonmgr.ImageSpec{
+					"fractiond": {Repository: "example.com/fractiond", Tag: "test"},
+					"mpsd":      {Repository: "example.com/mpsd", Tag: "test"},
+				}, "gpu-fractioning-daemon", testMpsdAuditLogTrue, testSupportSMSharingTrue, testFIPSOnlyDisabled,
+				testSkipGpuStackVersionChecksDisabled,
+			)
+			r.GpuOperatorChecker = newGpuOperatorChecker(false)
+			return r
+		}
+
+		// createReadyDaemonPod places a ready managed daemon pod on the node, as
+		// the DaemonSet controller would.
+		createReadyDaemonPod := func(name, nodeName string) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: namespace,
+					Labels:    map[string]string{daemonmgr.LabelManagedBy: daemonmgr.ManagedByValue},
+				},
+				Spec: corev1.PodSpec{
+					NodeName:   nodeName,
+					Containers: []corev1.Container{{Name: "daemon", Image: "example.com/fractiond:test"}},
+				},
+			}
+			ExpectWithOffset(1, k8sClient.Create(ctx, pod)).To(Succeed())
+			DeferCleanup(func() {
+				ExpectWithOffset(1, client.IgnoreNotFound(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)))).To(Succeed())
+			})
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			ExpectWithOffset(1, k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		}
+
+		// removeGpuFractioningCondition drops the node's condition, as a node
+		// object recreated or rewritten outside the operator would.
+		removeGpuFractioningCondition := func(nodeName string) {
+			node := &corev1.Node{}
+			ExpectWithOffset(1, k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, node)).To(Succeed())
+			kept := node.Status.Conditions[:0]
+			for _, cond := range node.Status.Conditions {
+				if string(cond.Type) != daemonmgr.NodeConditionType {
+					kept = append(kept, cond)
+				}
+			}
+			node.Status.Conditions = kept
+			ExpectWithOffset(1, k8sClient.Status().Update(ctx, node)).To(Succeed())
+		}
+
+		configReady := func() bool {
+			var config gpufractioningv1alpha1.GpuFractioningConfig
+			ExpectWithOffset(1, k8sClient.Get(ctx, typeNamespacedName, &config)).To(Succeed())
+			ready := meta.FindStatusCondition(config.Status.Conditions, daemonmgr.ConditionReady)
+			return ready != nil && ready.Status == metav1.ConditionTrue
+		}
+
+		It("restores a missing node condition on a steady-state reconcile", func() {
+			createNode("repair-node", map[string]string{
+				"gpu-fractioning-test/target":     "true",
+				driverinfo.NVIDIADriverMajorLabel: "615",
+			}, false)
+			createReadyDaemonPod("repair-daemon", "repair-node")
+			createConfig(resourceName, selectorLabels)
+
+			healthy := healthyReconciler()
+			request := reconcile.Request{NamespacedName: typeNamespacedName}
+			_, err := healthy.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = healthy.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(configReady()).To(BeTrue())
+			Expect(gpuFractioningConditionOf("repair-node")).NotTo(BeNil())
+
+			By("restoring the condition after it goes missing under a Ready config")
+			removeGpuFractioningCondition("repair-node")
+			_, err = healthy.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			restored := gpuFractioningConditionOf("repair-node")
+			Expect(restored).NotTo(BeNil())
+			Expect(restored.Status).To(Equal(corev1.ConditionTrue))
+		})
+
+		It("leaves a node mid driver upgrade without its condition", func() {
+			createNode("steady-node", map[string]string{
+				"gpu-fractioning-test/target":     "true",
+				driverinfo.NVIDIADriverMajorLabel: "615",
+			}, false)
+			createReadyDaemonPod("steady-daemon", "steady-node")
+			// The upgrade has started but its daemons have not drained yet, so a
+			// ready daemon pod still runs on the node.
+			createNode("upgrading-node", map[string]string{
+				"gpu-fractioning-test/target":     "true",
+				driverinfo.NVIDIADriverMajorLabel: "615",
+				daemonmgr.DriverUpgradeStateLabel: "upgrade-required",
+			}, false)
+			createReadyDaemonPod("upgrading-daemon", "upgrading-node")
+			createConfig(resourceName, selectorLabels)
+
+			healthy := healthyReconciler()
+			request := reconcile.Request{NamespacedName: typeNamespacedName}
+			for range 2 {
+				_, err := healthy.Reconcile(ctx, request)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(gpuFractioningConditionOf("upgrading-node")).To(BeNil())
+
+			By("not patching it when another targeted node needs repair")
+			// A repair patches every node with a managed pod, the upgrading one
+			// included, so it waits for the upgrade to end.
+			removeGpuFractioningCondition("steady-node")
+			_, err := healthy.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gpuFractioningConditionOf("upgrading-node")).To(BeNil())
+		})
+
 		It("completes deletion when no node carries the condition", func() {
 			createNode("idem-node", selectorLabels, false)
 

@@ -327,22 +327,37 @@ func (r *GpuFractioningConfigReconciler) evaluateDriverUpgrade(ctx context.Conte
 // reconcile skips patchNodeConditions, so a condition that a driver upgrade or a
 // CR delete removed would otherwise never be written again.
 func (r *GpuFractioningConfigReconciler) nodeConditionsNeedRepair(ctx context.Context, config *v1alpha1.GpuFractioningConfig) (bool, error) {
+	// Paged like the other node scans, so a steady-state reconcile on a large
+	// cluster holds one page at a time; it stops at the first node to repair.
+	listOpts := []client.ListOption{
+		client.MatchingLabels(config.Spec.NodeSelector),
+		client.Limit(nodeListPageSize),
+	}
 	var nodeList corev1.NodeList
-	if err := r.APIReader.List(ctx, &nodeList, client.MatchingLabels(config.Spec.NodeSelector)); err != nil {
-		return false, fmt.Errorf("listing nodes for node condition repair: %w", err)
-	}
-	for i := range nodeList.Items {
-		node := &nodeList.Items[i]
-		// evaluateDriverUpgrade removes the condition from an upgrading node on
-		// purpose.
-		if state, ok := node.Labels[daemonmgr.DriverUpgradeStateLabel]; ok && state != daemonmgr.DriverUpgradeStateDone {
-			continue
+	for {
+		if err := r.APIReader.List(ctx, &nodeList, listOpts...); err != nil {
+			return false, fmt.Errorf("listing nodes for node condition repair: %w", err)
 		}
-		if cond, found := daemonmgr.FindNodeCondition(node); !found || cond.Status != corev1.ConditionTrue {
-			return true, nil
+		for i := range nodeList.Items {
+			node := &nodeList.Items[i]
+			// evaluateDriverUpgrade removes the condition from an upgrading node on
+			// purpose.
+			if state, ok := node.Labels[daemonmgr.DriverUpgradeStateLabel]; ok && state != daemonmgr.DriverUpgradeStateDone {
+				continue
+			}
+			if cond, found := daemonmgr.FindNodeCondition(node); !found || cond.Status != corev1.ConditionTrue {
+				return true, nil
+			}
+		}
+		if nodeList.Continue == "" {
+			return false, nil
+		}
+		listOpts = []client.ListOption{
+			client.MatchingLabels(config.Spec.NodeSelector),
+			client.Limit(nodeListPageSize),
+			client.Continue(nodeList.Continue),
 		}
 	}
-	return false, nil
 }
 
 // buildOptions resolves the BuildOptions shared by all daemons. DefaultImages
