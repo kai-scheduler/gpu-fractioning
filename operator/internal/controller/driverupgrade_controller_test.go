@@ -191,3 +191,62 @@ func TestRemoveDriverMajorLabels(t *testing.T) {
 		t.Fatalf("cpu-a driver label was changed: %v", got.Labels)
 	}
 }
+
+// TestNodeConditionsNeedRepair verifies that a Ready CR still patches the node
+// conditions when a targeted node lacks gpu-fractioning Ready=True, as a node
+// does after a driver upgrade or a CR delete-and-recreate removed it.
+func TestNodeConditionsNeedRepair(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	node := func(name string, labels map[string]string, status *corev1.ConditionStatus) client.Object {
+		n := upgradeTestNode(name, labels)
+		if status != nil {
+			n.Status.Conditions = []corev1.NodeCondition{{
+				Type:   corev1.NodeConditionType(daemonmgr.NodeConditionType),
+				Status: *status,
+			}}
+		}
+		return n
+	}
+	gpu := map[string]string{"nvidia.com/gpu.present": "true"}
+	upgrading := map[string]string{
+		"nvidia.com/gpu.present":          "true",
+		daemonmgr.DriverUpgradeStateLabel: "pod-deletion-required",
+	}
+	upgradeDone := map[string]string{
+		"nvidia.com/gpu.present":          "true",
+		daemonmgr.DriverUpgradeStateLabel: daemonmgr.DriverUpgradeStateDone,
+	}
+	ready, notReady := corev1.ConditionTrue, corev1.ConditionFalse
+
+	tests := []struct {
+		name  string
+		nodes []client.Object
+		want  bool
+	}{
+		{"every targeted node is ready", []client.Object{node("a", gpu, &ready), node("b", upgradeDone, &ready)}, false},
+		{"a targeted node lost the condition", []client.Object{node("a", gpu, &ready), node("b", upgradeDone, nil)}, true},
+		{"a targeted node reports False", []client.Object{node("a", gpu, &notReady)}, true},
+		{"an upgrading node has none on purpose", []client.Object{node("a", gpu, &ready), node("b", upgrading, nil)}, false},
+		{"an untargeted node has none", []client.Object{node("a", gpu, &ready), node("c", map[string]string{}, nil)}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.nodes...).Build()
+			r := &GpuFractioningConfigReconciler{APIReader: fc, Client: fc}
+			cfg := &v1alpha1.GpuFractioningConfig{
+				Spec: v1alpha1.GpuFractioningConfigSpec{NodeSelector: gpu},
+			}
+			got, err := r.nodeConditionsNeedRepair(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("nodeConditionsNeedRepair: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("nodeConditionsNeedRepair = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
