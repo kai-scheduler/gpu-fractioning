@@ -19,6 +19,7 @@ SPDX-License-Identifier: Apache-2.0
     - [Pod request and binding](#pod-request-and-binding)
     - [Compute units and parsing](#compute-units-and-parsing)
     - [Node status and capacity](#node-status-and-capacity)
+      - [Candidate ComputeReady reasons](#candidate-computeready-reasons)
     - [Allocation example](#allocation-example)
     - [Nodes with different chunk counts](#nodes-with-different-chunk-counts)
   - [Capability discovery](#capability-discovery)
@@ -135,6 +136,38 @@ status:
 
 Memory-only Pods require `Ready=True`. Compute Pods require both conditions to be `True`.
 A missing or unknown required condition blocks placement. KAI also rejects SM placement without a valid positive count.
+
+##### Candidate ComputeReady reasons
+
+**For review.** All `ComputeReady` reason names, including the example above, are provisional.
+Use `status` for placement. The operator would publish one machine-readable `reason` and put diagnostic details in `message`.
+Only `True` permits new compute work. The operator removes the chunk count when it withdraws readiness.
+
+| Status | Candidate reason | When it applies |
+|---|---|---|
+| `True` | `ComputeFractionsSupported` | The node is ready for both compute modes. |
+| `False` | `GPUDriverVersionUnsupported` | The NVIDIA driver is older than r620. |
+| `False` | `CUDAVersionUnsupported` | The CUDA driver API is below 13.5. |
+| `False` | `GPUArchitectureUnsupported` | A GPU lacks a required compute capability. |
+| `False` | `MIGEnabled` | An assignable GPU has MIG enabled. |
+| `False` | `HeterogeneousGPUs` | Chunk counts differ where equality is required. |
+| `False` | `SMSharingDisabled` | The installation disables SM sharing. |
+| `False` | `RuntimeUnsupported` | The runtime cannot require the NRI plugin. |
+| `False` | `ChunkDiscoveryFailed` | An assignable GPU lacks a valid chunk count. |
+| `False` | `GPUInventoryMismatch` | MPS and the local inventory disagree on GPU identities. |
+| `False` | `ComputeProbeFailed` | The probe reported a failure without a more specific reason. |
+| `False` | `DaemonsNotReady` | A required node daemon is unhealthy. |
+| `False` | `MPSRecovering` | MPS restarted and recovery is still in progress. |
+| `False` | `ReconciliationFailed` | The node could not reconcile MPS state with live containers. |
+| `False` | `CapacityChanged` | Capacity changed and the node needs draining and revalidation. |
+| `Unknown` | `ProbePending` | The first probe has yet to complete. |
+| `Unknown` | `ProbeStale` | The result belongs to an earlier daemon Pod or MPS generation. |
+| `Unknown` | `ProbeUnavailable` | The operator cannot obtain a probe result. |
+
+Two decisions remain open.
+
+- **Missing evidence.** Should the last three reasons use `Unknown` to distinguish missing evidence from a failed check, or use `False` for all three? Both choices block new compute work.
+- **Names.** Prefer the [existing constant](../../../operator/internal/common/daemonmgr/status.go) `GPUDriverVersionUnsupported` over `DriverVersionUnsupported`. Could the existing `ComponentNotReady` also cover daemon health, or is `DaemonsNotReady` clearer?
 
 #### Allocation example
 
