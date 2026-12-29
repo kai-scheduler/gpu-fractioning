@@ -22,6 +22,7 @@ SPDX-License-Identifier: Apache-2.0
       - [Candidate ComputeReady reasons](#candidate-computeready-reasons)
     - [Allocation example](#allocation-example)
     - [Nodes with different chunk counts](#nodes-with-different-chunk-counts)
+    - [Metric name override](#metric-name-override)
   - [Capability discovery](#capability-discovery)
   - [Container creation and MPS object ownership](#container-creation-and-mps-object-ownership)
   - [MPS enforcement](#mps-enforcement)
@@ -37,6 +38,7 @@ SPDX-License-Identifier: Apache-2.0
   - [Graduation Criteria](#graduation-criteria)
 - [Alternatives](#alternatives)
 - [Appendix](#appendix)
+  - [Question for the NVIDIA MPS team](#question-for-the-nvidia-mps-team)
   - [Questions for KAI Scheduler](#questions-for-kai-scheduler)
   - [Implementation issues to open](#implementation-issues-to-open)
 <!-- /toc -->
@@ -45,6 +47,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Workloads can request GPU memory and select a sharing mode today. This proposal adds per-GPU compute requests for streaming multiprocessor (SM) chunks or weighted time slices.
 KAI accounts for requests. Each `mpsd` Pod publishes readiness and capacity directly on its own Node and enforces assignments through NVIDIA Multi-Process Service (MPS).
+`metricsd` exposes [allocated compute per GPU](#monitoring) as `gpu_fractioning_gpu_compute_allocated_portion` with a [configurable name](#metric-name-override).
 
 ## Motivation
 
@@ -65,9 +68,9 @@ Alpha excludes compute quota and fair share, live resizing, unequal requests acr
 | KAI admission | Validate the single fractional container in `NvFractions` mode, derive `shareable` and freeze compute keys at Pod creation. |
 | KAI scheduler and binder | Track requests and releases per GPU. Bind only when memory, mode and compute fit. |
 | Operator | Deploy daemons, coordinate upgrades and clean up after removal. |
-| `mpsd` | Check local health and publish both conditions and the chunk count. |
-| `fractiond` and `mpsd` | Verify assignments and manage MPS objects. |
-| `metricsd` | Report allocations for monitoring only. |
+| `fractiond` | Verify container assignments and request allocation or release as containers start and stop. |
+| `mpsd` | Check local health and publish both conditions and the chunk count. Manage MPS partitions, namespaces and weighted servers, including recovery after restarts. |
+| `metricsd` | Export the allocated compute fraction per shared GPU under a configurable metric name. |
 
 ### Limitations, Risks, and Mitigations
 
@@ -144,6 +147,12 @@ status:
 Memory-only Pods require `Ready=True`. Compute Pods need both conditions true. SM placement also requires a positive count.
 The count is reservable capacity per GPU, independent of current usage.
 
+**Can both conditions be true?** Yes, on a qualified node. Compute Pods also require memory limits. [MPS v3](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#features) can enable memory accounting and context sharing together. That alone does not prove that memory-only and compute Pods can share a GPU. Verify [coexistence](#hardware-validation) in both start orders before enabling compute.
+
+- If only same-GPU mixing fails, KAI must separate the two workload types by GPU before we enable compute on that configuration.
+- If even separate GPUs on one node cannot host both workload types, propose `gpu-fractioning.nvidia.com/MemoryReady` for **memory-only placement**. Keep `Ready` for daemon health. Require `Ready` plus the relevant workload condition, with only one workload type enabled per node. Keep compute disabled until KAI honors this distinction, since older schedulers use `Ready` alone for memory-only Pods.
+- If compute Pods lose their own memory limits, keep `ComputeReady=False` regardless of placement.
+
 ##### Candidate ComputeReady reasons
 
 **Provisional.** Use `status` for placement, `reason` for classification and `message` for details.
@@ -188,6 +197,18 @@ For GPUs with 16, 16, 12 and 12 chunks, assume all other checks pass.
 
 Both options preserve memory readiness. Validate borrowing of any unadvertised capacity before promising it.
 
+#### Metric name override
+
+Add the optional string `spec.metricsAgent.metricNames.gpuComputeAllocatedPortion` to the existing [`GpuFractioningConfig` metric name overrides](../../../api/v1alpha1/gpufractioningconfig_types.go#L161). The default is `gpu_fractioning_gpu_compute_allocated_portion`. To export the name requested by KAI, set these Helm values.
+
+```yaml
+metricsAgent:
+  metricNames:
+    gpuComputeAllocatedPortion: gpu_compute_allocated_portion
+```
+
+The operator passes the override to `metricsd` through `--metric-name-gpu-compute-allocated-portion`. Standalone deployments can also set `METRIC_NAME_GPU_COMPUTE_ALLOCATED_PORTION`. A blank value retains the default. Reject invalid or duplicate names at startup. An override renames the gauge without changing its labels or publishing a second series.
+
 ### Capability discovery
 
 1. **Health.** Preserve the [existing readiness rule](../../../operator/internal/common/daemonmgr/status.go#L17). Check MPS and the local `fractiond` Pod, including its optional metrics sidecar. Use authenticated local checks with timeouts, independent of Node readiness. Set `Ready=True` only when all required daemons are healthy.
@@ -199,9 +220,12 @@ Withdraw compute readiness and drain before changing capacity. Unexpected change
 
 ### Container creation and MPS object ownership
 
-`fractiond` sends typed `Ensure`, `Release` and `Reconcile` calls over a private Unix socket. `mpsd` serializes changes and rejects raw commands.
+Keep both DaemonSets. The proposed transport is a private Unix socket in a dedicated `hostPath` directory shared by the two daemon Pods on each node. Keep it outside workload mounts.
+`fractiond` sends typed `Ensure`, `Release` and `Reconcile` requests to `mpsd` over this socket. As the MPS supervisor, `mpsd` can serialize resource changes and coordinate recovery after a restart. It rejects raw commands.
 
-1. In the Node Resource Interface (NRI) [create callback](../../../fractioning-manager/fractiond/internal/plugin.go#L460), validate compute keys before memory defaults or early returns. Require valid memory, policy and distinct assigned GPUs even on direct binds. Accept UUIDs, qualified CDI names and unambiguous indices. Reject wildcards.
+**Open decision.** Can preparation begin after binding, before the Node Resource Interface (NRI) create callback? Measure setup latency under concurrent starts before choosing between early preparation and synchronous setup. In either case the callback must return promptly and reject an unverified allocation.
+
+1. In the [create callback](../../../fractioning-manager/fractiond/internal/plugin.go#L460), validate compute keys before memory defaults or early returns. Require valid memory, policy and distinct assigned GPUs even on direct binds. Accept UUIDs, qualified CDI names and unambiguous indices. Reject wildcards.
 2. Key allocations by Pod UID and container name, plus GPU UUID for partitions. Bind operations to runtime container ID and MPS generation. Hash identities into stable names. Reuse verified matches and reject conflicting attempts.
 3. Verify **every** GPU before [injecting](../../../fractioning-manager/fractiond/internal/injection/injection.go) the client directory at `/tmp/nvidia-mps`. Set `CUDA_MPS_PIPE_DIRECTORY` accordingly. Preserve memory and device injection.
 4. On [`StopContainer`](https://github.com/containerd/nri/blob/v0.12.5/pkg/stub/stub.go#L120) or fallback `RemoveContainer`, confirm exit and detach. Clear assignments before deleting namespaces and partitions, or delete the dedicated server. Ignore stale releases and reject replacements pending cleanup.
@@ -251,12 +275,19 @@ Separate placement protects weighted jobs but reduces scheduling flexibility. Mi
 
 ### Monitoring
 
-[`metricsd`](../../../fractioning-manager/metricsd/internal/metrics/exporter.go) reports `gpu_fractioning_gpu_compute_allocated_ratio{gpu_uuid,mode}` as verified requests divided by physical chunks or 100 points. A GPU with 12 reserved chunks out of 16 reads 0.75 even when idle.
-Exclude burst, count each owner once, emit zero for memory-only sharing and omit unknown or stale values. Rebuild [mappings](../../../fractioning-manager/common/mapping/fsstore/record.go) on resync. Log rejected operations by device and reason.
+[`metricsd`](../../../fractioning-manager/metricsd/internal/metrics/exporter.go) exports the [configurable Prometheus gauge](#metric-name-override) `gpu_fractioning_gpu_compute_allocated_portion` once per shared GPU with labels `gpu_uuid` and `mode`. Values range from 0 to 1. A value of `0.75` means 75% of compute capacity is allocated, even when the GPU is idle.
+
+| Mode | Sum verified requests on that GPU | Example |
+|---|---|---|
+| `sm-sharing` | Divide reserved chunks by the GPU’s physical chunk count. | 12 of 16 chunks → `0.75` |
+| `time-slicing` | Divide allocated weight points by 100. | 25 + 50 points → `0.75` |
+
+Extend the [container mapping](../../../fractioning-manager/common/mapping/fsstore/record.go) with verified allocations and capacity. Count each allocation once per GPU. Exclude limits and borrowed capacity. Report zero for memory-only sharing and omit stale or unknown values until resync. Keep existing per-Pod metrics unchanged.
 
 ### Test Plan
 
 - **Parsing.** Share fixtures for modes, defaults, boundaries, key lengths, device formats and admission mutations.
+- **Metrics.** Verify per-GPU totals in both modes, idle and memory-only workloads, release and resync. Test default, custom, blank, invalid and duplicate names through the operator and exporter.
 - **Publication.** Test stale generations, sidecar failures, concurrent updates and writer handoff. Reject cross-node or unrelated writes. Crash `mpsd` during publication and interrupt API access.
 - **Scale.** Simulate 20,000 nodes. Measure rollout bursts, retries and stale readiness duration. Expect no writes for unchanged state.
 - **[Cluster](../../../test/e2e).** Verify release ordering, rollback, metrics cleanup, version skew and memory compatibility. Measure server cost and p99 setup time against the NRI deadline.
@@ -268,7 +299,8 @@ Datacenter testing is pending. Record GPU, chunks, driver, CUDA, runtime, toolki
 
 | Risk | Required evidence | If it fails |
 |---|---|---|
-| [Active clients](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html) ([RTX 4060 Ti report](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4982477390)) | Add and remove a second live partition. Mix memory-only clients in both orders, including full reservation. | Block SM support or require separation if only mixing fails. |
+| Same node, separate GPUs | Run a memory-only Pod on GPU A and a compute Pod on GPU B under one MPS daemon. Test both start orders and each compute mode. Verify CUDA work, memory caps on both Pods and the compute policy. | Keep compute disabled and evaluate the [conditional MemoryReady API](#node-status-and-capacity) if each workload passes alone. |
+| Same GPU, same mode | Repeat on one GPU in both orders for each mode. Check [live partition changes](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#sm-partitions), full reservation and unpartitioned client access ([reported failure](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4982477390)). | Require GPU separation if only mixing fails. |
 | Reclaim | Test all three SM policies. Restart an owner during borrowing. In-flight work finishes and the reservation returns without client cooperation. | Block SM support. |
 | Bypass | Test both selectors across processes and GPUs with conflicting variables and alternate sockets. | Reject unsafe routing. |
 | Weighted turns | Test 1%, 29%, 99%, 50/25, idle redistribution, 100 one-point servers and 70 points against unweighted clients. Set base policy before creating `shared`. | Agree on minima, concurrency and mixing before rollout. |
@@ -285,17 +317,26 @@ Enable Alpha only after both modes pass, local health checks match existing Pod 
 | **Prefer direct publication by `mpsd`** | Distributes checks and writes across nodes. No central watch for compute updates. | Requires restricted Node access and local health checks. A crash can leave stale status. |
 | Operator publishes both conditions and capacity | Retains existing Pod health checks and can detect a failed publisher. | Requires an internal `gpu-fractioning.nvidia.com/compute-probe` Node annotation from `mpsd`. The operator watches updates and rejects stale Pod UIDs or MPS generations. |
 | Derive `shareable` locally instead of at admission | Removes a redundant annotation. | Both projects must agree on the derivation and change the proposed contract. |
-| **Prefer `mpsd` via a private socket** | One owner serializes changes and observes daemon restarts | Adds local RPC latency, authentication and version compatibility |
-| Run the MPS CLI in `fractiond` | Avoids an extra RPC | Adds driver dependencies to a [scratch image](../../../fractioning-manager/fractiond/build/Dockerfile) and splits lifecycle management |
+
+We ruled out running the MPS CLI in `fractiond`. It would avoid a local RPC, but would add NVIDIA tooling to the [minimal plugin image](../../../fractioning-manager/fractiond/build/Dockerfile) and split responsibility for MPS recovery across both daemons.
 
 ## Appendix
 
+### Question for the NVIDIA MPS team
+
+On r620 or later, can one MPS v3 daemon enforce per-container GPU memory limits for both a memory-only workload and a workload requesting compute on the same GPU, regardless of which starts first?
+
+- **SM sharing.** Can we create a partition while an unpartitioned client is active? Can an unpartitioned client join after a partition exists without reducing the reserved SMs?
+- **Weighted time-slicing.** Can an unweighted client coexist with a weighted server, and how is its share determined?
+
+If either combination is unsupported, is separating workloads onto different GPUs under the same daemon sufficient, or must they run on separate nodes?
+
 ### Questions for KAI Scheduler
 
-1. Can we freeze the Node keys and [mixed-count policy](#nodes-with-different-chunk-counts)? Should explicit SM limits above advertised capacity block placement?
-2. Will KAI separate incompatible clients in both arrival orders? Can it accept best-effort time-slicing without a leftover guarantee?
-3. Will KAI admission protect the NRI requirement and reject the runtime’s missing-plugin toleration annotation? Which binder formats and runtime versions must we test together?
-4. Who handles permanent failures after binding?
+1. **Node API.** Can we finalize `ComputeReady`, `sm-chunks-per-gpu` and the [mixed-count policy](#nodes-with-different-chunk-counts)?
+2. **Binding.** When are GPU assignments final and visible so gpu-fractioning can safely start preparing allocations?
+3. **Coexistence.** Can KAI separate incompatible workloads by GPU in either arrival order? If separate nodes are required, can KAI use [`MemoryReady`](#node-status-and-capacity) for memory-only placement?
+4. **Failure recovery.** Who handles a failed allocation after binding? When should a retry on the same node give way to rescheduling, and who triggers it?
 
 ### Implementation issues to open
 
