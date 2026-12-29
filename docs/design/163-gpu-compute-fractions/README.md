@@ -19,6 +19,7 @@ SPDX-License-Identifier: Apache-2.0
     - [Pod request and binding](#pod-request-and-binding)
     - [Compute units and parsing](#compute-units-and-parsing)
     - [Node status and capacity](#node-status-and-capacity)
+      - [Conditional MemoryReady for separate nodes](#conditional-memoryready-for-separate-nodes)
       - [Candidate ComputeReady reasons](#candidate-computeready-reasons)
     - [Allocation example](#allocation-example)
     - [Nodes with different chunk counts](#nodes-with-different-chunk-counts)
@@ -69,7 +70,7 @@ Alpha excludes compute quota and fair share, live resizing, unequal requests acr
 | KAI scheduler and binder | Track requests and releases per GPU. Bind only when memory, mode and compute fit. |
 | Operator | Deploy daemons, coordinate upgrades and clean up after removal. |
 | `fractiond` | Verify container assignments and request allocation or release as containers start and stop. |
-| `mpsd` | Check local health and publish both conditions and the chunk count. Manage MPS partitions, namespaces and weighted servers, including recovery after restarts. |
+| `mpsd` | Check local health and publish Node conditions and the chunk count. Manage MPS partitions, namespaces and weighted servers, including recovery after restarts. |
 | `metricsd` | Export the allocated compute fraction per shared GPU under a configurable metric name. |
 
 ### Limitations, Risks, and Mitigations
@@ -126,7 +127,7 @@ KAI and [fractiond's parser](../../../fractioning-manager/fractiond/internal/ann
 #### Node status and capacity
 
 Today the [operator](../../../operator/internal/controller/gpufractioningconfig_controller.go#L435) publishes `Ready`.
-The proposed handoff moves that responsibility to `mpsd` and adds one condition and one annotation. This handoff applies only to nodes managed by the NVIDIA `mpsd` DaemonSet.
+On managed NVIDIA nodes, the local `mpsd` Pod takes over `Ready` and publishes `ComputeReady` and `sm-chunks-per-gpu`. Add [`MemoryReady`](#conditional-memoryready-for-separate-nodes) only if MPS requires separate nodes for memory-only and compute Pods.
 
 ```yaml
 apiVersion: v1
@@ -144,14 +145,24 @@ status:
       reason: ComputeFractionsSupported
 ```
 
-Memory-only Pods require `Ready=True`. Compute Pods need both conditions true. SM placement also requires a positive count.
+By default, memory-only Pods require `Ready=True`. Compute Pods require `Ready=True` and `ComputeReady=True`. SM placement also requires a positive count.
 The count is reservable capacity per GPU, independent of current usage.
 
-**Can both conditions be true?** Yes, on a qualified node. Compute Pods also require memory limits. [MPS v3](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#features) can enable memory accounting and context sharing together. That alone does not prove that memory-only and compute Pods can share a GPU. Verify [coexistence](#hardware-validation) in both start orders before enabling compute.
+##### Conditional MemoryReady for separate nodes
 
-- If only same-GPU mixing fails, KAI must separate the two workload types by GPU before we enable compute on that configuration.
-- If even separate GPUs on one node cannot host both workload types, propose `gpu-fractioning.nvidia.com/MemoryReady` for **memory-only placement**. Keep `Ready` for daemon health. Require `Ready` plus the relevant workload condition, with only one workload type enabled per node. Keep compute disabled until KAI honors this distinction, since older schedulers use `Ready` alone for memory-only Pods.
-- If compute Pods lose their own memory limits, keep `ComputeReady=False` regardless of placement.
+[MPS v3](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#features) can enable memory accounting and context sharing together. [Test coexistence](#hardware-validation) in both start orders. If only same-GPU mixing fails, KAI must separate the workloads by GPU. No extra Node condition is needed in that case.
+
+If both workload types work independently but cannot coexist even on different GPUs on one node, introduce **`gpu-fractioning.nvidia.com/MemoryReady`** in `Node.status.conditions[]`. In this configuration, `mpsd` publishes both workload conditions according to the node’s assigned role and local health. `Ready` remains the common daemon health check. `MemoryReady` controls **memory-only placement**. Compute Pods still require working memory limits.
+
+| `Ready` | `MemoryReady` | `ComputeReady` | Eligible workloads when separate nodes are required |
+|---|---|---|---|
+| True | True | False | Memory-only Pods |
+| True | False | True | Compute Pods with memory limits |
+| True | False | False | None, including during a role change |
+| True | True | True | None. Conflicting roles. |
+| False | Any | Any | None |
+
+Missing or unknown conditions block placement under this policy. A compute failure cannot switch a node to memory-only use. Set both workload conditions to `False` and drain existing workloads before changing roles. Enable separation only after KAI supports these rules. Older schedulers accept memory-only Pods based on `Ready` alone.
 
 ##### Candidate ComputeReady reasons
 
@@ -257,7 +268,7 @@ Separate placement protects weighted jobs but reduces scheduling flexibility. Mi
 
 ### Failure behavior and recovery
 
-- **Restart.** On MPS exit, `mpsd` blocks setup and withdraws readiness. If `mpsd` itself crashes, stale `True` can persist until restart and API recovery. On restart invalidate stale readiness and recheck both conditions. Persistent failures may strand bound Pods.
+- **Restart.** On MPS exit, `mpsd` blocks setup and withdraws readiness. If `mpsd` itself crashes, stale `True` can persist until restart and API recovery. On restart invalidate stale readiness and recheck all applicable conditions. Persistent failures may strand bound Pods.
 - **Fail closed.** `fractiond` rejects compute starts without live verification by the current `mpsd`, even with `failOpen=true`. Preserve memory-only behavior. Budget queueing and response time within the [NRI deadline](https://github.com/containerd/nri/blob/v0.12.5/pkg/stub/stub.go). On timeout inspect uncertain outcomes, undo only this attempt and retry busy cleanup asynchronously.
 - **Recover.** After restart, uncertain creation or NRI `Synchronize`, reconcile against a complete runtime snapshot including in-flight creates. Delete only confirmed orphans. [Stop workloads](../../../fractioning-manager/fractiond/internal/audit/cri_stopper.go) that lost enforcement. Verify routes before restoring readiness.
 
@@ -289,6 +300,7 @@ Extend the [container mapping](../../../fractioning-manager/common/mapping/fssto
 - **Parsing.** Share fixtures for modes, defaults, boundaries, key lengths, device formats and admission mutations.
 - **Metrics.** Verify per-GPU totals in both modes, idle and memory-only workloads, release and resync. Test default, custom, blank, invalid and duplicate names through the operator and exporter.
 - **Publication.** Test stale generations, sidecar failures, concurrent updates and writer handoff. Reject cross-node or unrelated writes. Crash `mpsd` during publication and interrupt API access.
+- **Conditional readiness.** Verify unchanged memory placement without `MemoryReady` by default. With separate nodes, test every [placement combination](#conditional-memoryready-for-separate-nodes), missing conditions, compute failures and role changes during drain.
 - **Scale.** Simulate 20,000 nodes. Measure rollout bursts, retries and stale readiness duration. Expect no writes for unchanged state.
 - **[Cluster](../../../test/e2e).** Verify release ordering, rollback, metrics cleanup, version skew and memory compatibility. Measure server cost and p99 setup time against the NRI deadline.
 - **[Fake MPS](../../../hack/fake-mps/main.go).** Fail GPU two, lose replies and replay old cleanup during restarts. Check for leaks, double allocation and deletion of live routes.
@@ -299,7 +311,7 @@ Datacenter testing is pending. Record GPU, chunks, driver, CUDA, runtime, toolki
 
 | Risk | Required evidence | If it fails |
 |---|---|---|
-| Same node, separate GPUs | Run a memory-only Pod on GPU A and a compute Pod on GPU B under one MPS daemon. Test both start orders and each compute mode. Verify CUDA work, memory caps on both Pods and the compute policy. | Keep compute disabled and evaluate the [conditional MemoryReady API](#node-status-and-capacity) if each workload passes alone. |
+| Same node, separate GPUs | Run a memory-only Pod on GPU A and a compute Pod on GPU B under one MPS daemon. Test both start orders and each compute mode. Verify CUDA work, memory caps on both Pods and the compute policy. | If each workload passes alone, require [separate nodes with MemoryReady](#conditional-memoryready-for-separate-nodes). Otherwise keep compute disabled. |
 | Same GPU, same mode | Repeat on one GPU in both orders for each mode. Check [live partition changes](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#sm-partitions), full reservation and unpartitioned client access ([reported failure](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4982477390)). | Require GPU separation if only mixing fails. |
 | Reclaim | Test all three SM policies. Restart an owner during borrowing. In-flight work finishes and the reservation returns without client cooperation. | Block SM support. |
 | Bypass | Test both selectors across processes and GPUs with conflicting variables and alternate sockets. | Reject unsafe routing. |
@@ -315,7 +327,7 @@ Enable Alpha only after both modes pass, local health checks match existing Pod 
 | Choice | Benefit | Cost |
 |---|---|---|
 | **Prefer direct publication by `mpsd`** | Distributes checks and writes across nodes. No central watch for compute updates. | Requires restricted Node access and local health checks. A crash can leave stale status. |
-| Operator publishes both conditions and capacity | Retains existing Pod health checks and can detect a failed publisher. | Requires an internal `gpu-fractioning.nvidia.com/compute-probe` Node annotation from `mpsd`. The operator watches updates and rejects stale Pod UIDs or MPS generations. |
+| Operator publishes Node conditions and capacity | Retains existing Pod health checks and can detect a failed publisher. | Requires an internal `gpu-fractioning.nvidia.com/compute-probe` Node annotation from `mpsd`. The operator watches updates and rejects stale Pod UIDs or MPS generations. |
 | Derive `shareable` locally instead of at admission | Removes a redundant annotation. | Both projects must agree on the derivation and change the proposed contract. |
 
 We ruled out running the MPS CLI in `fractiond`. It would avoid a local RPC, but would add NVIDIA tooling to the [minimal plugin image](../../../fractioning-manager/fractiond/build/Dockerfile) and split responsibility for MPS recovery across both daemons.
@@ -335,7 +347,7 @@ If either combination is unsupported, is separating workloads onto different GPU
 
 1. **Node API.** Can we finalize `ComputeReady`, `sm-chunks-per-gpu` and the [mixed-count policy](#nodes-with-different-chunk-counts)?
 2. **Binding.** When are GPU assignments final and visible so gpu-fractioning can safely start preparing allocations?
-3. **Coexistence.** Can KAI separate incompatible workloads by GPU in either arrival order? If separate nodes are required, can KAI use [`MemoryReady`](#node-status-and-capacity) for memory-only placement?
+3. **Coexistence.** Can KAI separate incompatible workloads by GPU in either arrival order? If separate nodes are required, how will KAI and `mpsd` agree on node roles and activate the [`MemoryReady` rules](#conditional-memoryready-for-separate-nodes)?
 4. **Failure recovery.** Who handles a failed allocation after binding? When should a retry on the same node give way to rescheduling, and who triggers it?
 
 ### Implementation issues to open
