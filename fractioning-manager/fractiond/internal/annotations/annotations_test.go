@@ -40,6 +40,9 @@ func TestParseToMemoryMiB(t *testing.T) {
 		{name: "empty string", input: "", expectedErr: true},
 		{name: "whitespace is invalid", input: "  2048Mi  ", expectedErr: true},
 		{name: "garbage", input: "notanumber", expectedErr: true},
+		{name: "largest int64 byte count", input: "9223372036854775807", expected: "8796093022208"},
+		{name: "byte count above int64 that wraps to 1Gi is error", input: "18446744074783293440", expectedErr: true},
+		{name: "negative byte count that wraps to 1Gi is error", input: "-18446744072635809792", expectedErr: true},
 	}
 
 	for _, tt := range tests {
