@@ -1,0 +1,49 @@
+# Copyright 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: metricsAgent values
+templates:
+  - default-cr.yaml
+tests:
+  - it: omits optional metricsAgent fields by default
+    asserts:
+      - equal:
+          path: spec.metricsAgent.enabled
+          value: true
+      - notExists:
+          path: spec.metricsAgent.logLevel
+      - notExists:
+          path: spec.metricsAgent.metricNames
+      - notExists:
+          path: spec.metricsAgent.volumes
+      - notExists:
+          path: spec.metricsAgent.volumeMounts
+
+  - it: passes logLevel, volumes and volumeMounts through to spec.metricsAgent
+    set:
+      metricsAgent:
+        logLevel: debug
+        volumes:
+          - name: nvml-mock-cfg
+            configMap:
+              name: nvml-mock-config
+        volumeMounts:
+          - name: nvml-mock-cfg
+            mountPath: /etc/nvml-mock
+            readOnly: true
+    asserts:
+      - equal:
+          path: spec.metricsAgent.logLevel
+          value: debug
+      - equal:
+          path: spec.metricsAgent.volumes
+          value:
+            - name: nvml-mock-cfg
+              configMap:
+                name: nvml-mock-config
+      - equal:
+          path: spec.metricsAgent.volumeMounts
+          value:
+            - name: nvml-mock-cfg
+              mountPath: /etc/nvml-mock
+              readOnly: true

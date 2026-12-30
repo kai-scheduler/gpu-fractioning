@@ -63,9 +63,10 @@ type FractioningAgentSpec struct {
 	// +optional
 	AnnotationPrefix string `json:"annotationPrefix,omitempty"`
 
-	// failOpen controls behavior when annotation parsing fails.
-	// If true, the container is created without GPU memory limits.
-	// Default: false
+	// failOpen controls behavior when annotation parsing fails. If true, do not
+	// fail container creation on annotation parse errors: a bad GPU memory
+	// annotation starts the container without GPU memory limits, and a bad
+	// compute-mode annotation falls back to time-slicing. Default: false.
 	// +optional
 	FailOpen *bool `json:"failOpen,omitempty"`
 
@@ -188,7 +189,7 @@ type MpsDaemonSpec struct {
 	Backoff *metav1.Duration `json:"backoff,omitempty"`
 
 	// maxRetries is the maximum number of MPS daemon restart attempts before giving up.
-	// 0 means unlimited. Default: 0.
+	// 0 means unlimited. Default: 5.
 	// +optional
 	MaxRetries *int32 `json:"maxRetries,omitempty"`
 

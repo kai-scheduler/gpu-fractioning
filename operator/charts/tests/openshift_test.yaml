@@ -20,12 +20,12 @@ tests:
   - it: leaves criSocketPath unset on a cluster without the OpenShift API group
     template: default-cr.yaml
     asserts:
-      # Absent, not empty: the API server defaults the field to containerd's
-      # socket only when the CR omits it.
+      # Absent, not empty: leaving the CR field unset lets the operator and
+      # fractiond default it to containerd's socket.
       - notExists:
           path: spec.fractioningAgent.criSocketPath
-      # The object must still be present for that defaulting, and for
-      # retroactiveEnforcement to default to true with it.
+      # The object must still be present so the API server defaults
+      # retroactiveEnforcement to true.
       - exists:
           path: spec.fractioningAgent
 

@@ -35,7 +35,9 @@ type cliFlags struct {
 	annotationPrefix string
 	// mpsPipeDir is the MPS pipe directory path.
 	mpsPipeDir string
-	// failOpen skips a container on parse error instead of blocking it.
+	// failOpen avoids failing container creation on annotation parse errors: a
+	// bad GPU memory annotation starts the container without GPU memory limits,
+	// and a bad compute-mode annotation falls back to time-slicing.
 	failOpen bool
 	// supportSMSharing is the sm-sharing installation-time chicken bit; when
 	// false, the gpu-compute.mode: sm-sharing annotation is rejected like any
@@ -80,7 +82,7 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.socketPath, "socket-path", env.String("NRI_SOCKET_PATH", defaultNRISocketPath), "path to the NRI runtime socket")
 	flag.StringVar(&f.annotationPrefix, "annotation-prefix", configuration.DefaultAnnotationPrefix, "annotation prefix for GPU memory config")
 	flag.StringVar(&f.mpsPipeDir, "pipe-dir", configuration.DefaultMPSPipeDirectory, "MPS pipe directory path")
-	flag.BoolVar(&f.failOpen, "fail-open", false, "if true, annotation parse errors skip the container instead of blocking it")
+	flag.BoolVar(&f.failOpen, "fail-open", false, "if true, do not fail container creation on annotation parse errors: a bad GPU memory annotation starts the container without GPU memory limits, and a bad compute-mode annotation falls back to time-slicing")
 	flag.BoolVar(&f.supportSMSharing, "support-sm-sharing", env.Bool("SUPPORT_SM_SHARING", true), "if false, the gpu-compute.mode: sm-sharing annotation is rejected like any other invalid value")
 	flag.BoolVar(&f.injectCDIDevice, "inject-cdi-device", env.Bool("INJECT_CDI_DEVICE", false), "request each container's assigned GPU as a CDI device as well as NVIDIA_VISIBLE_DEVICES; required where the GPU Operator runs its own NRI plugin, which deletes the nvidia RuntimeClass the env var depends on")
 	flag.StringVar(&f.mapDir, "map-dir", env.String("MAP_DIR", fsstore.DefaultMapDir), "shared directory for the container->pod mapping handoff read by the metrics sidecar")

@@ -163,7 +163,7 @@ true
 
 {{/*
 The CRI socket path for the generated CR, or nothing to leave the field unset
-and let the API server default it to containerd's socket.
+and let the operator and fractiond default it to containerd's socket.
 
 An explicit value always wins. Otherwise OpenShift gets CRI-O's socket, since
 that is the runtime it ships and the containerd default is simply wrong there.

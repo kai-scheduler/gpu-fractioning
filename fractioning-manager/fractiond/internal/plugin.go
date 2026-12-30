@@ -45,7 +45,9 @@ type Config struct {
 	AnnotationPrefix string
 	// MPSPipeDirectory is the MPS pipe directory bind-mounted into GPU containers.
 	MPSPipeDirectory string
-	// FailOpen skips a container on parse error instead of blocking it.
+	// FailOpen avoids failing container creation on annotation parse errors: a
+	// bad GPU memory annotation starts the container without GPU memory limits,
+	// and a bad compute-mode annotation falls back to time-slicing.
 	FailOpen bool
 
 	// SupportSMSharing is the cluster's installation-time sm-sharing chicken
