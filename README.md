@@ -336,7 +336,7 @@ annotations:
 
 ## `GpuFractioningConfig` reference
 
-A single cluster-scoped CR configures the whole stack. Field docs are authoritative in [`api/v1alpha1/gpufractioningconfig_types.go`](api/v1alpha1/gpufractioningconfig_types.go).
+A single cluster-scoped CR configures the whole stack. Field docs are authoritative in [`api/v1alpha1/gpufractioningconfig_types.go`](api/v1alpha1/gpufractioningconfig_types.go). Defaults and Helm values for every field: [field reference](docs/reference/gpufractioningconfig.md).
 
 | Field | Description |
 |-------|-------------|
