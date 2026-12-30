@@ -38,14 +38,15 @@ SPDX-License-Identifier: Apache-2.0
   - [Graduation Criteria](#graduation-criteria)
 - [Alternatives](#alternatives)
 - [Appendix](#appendix)
-  - [Questions for KAI Scheduler](#questions-for-kai-scheduler)
+  - [Open decisions for Product and KAI](#open-decisions-for-product-and-kai)
   - [Implementation issues to open](#implementation-issues-to-open)
 <!-- /toc -->
 
 ## Summary
 
 Workloads can request GPU memory and select a sharing mode today. This proposal adds per-GPU compute requests for streaming multiprocessor (SM) chunks or weighted time slices.
-KAI accounts for requests. We propose a shared partition for memory-only SM clients and advertise the remaining chunks to KAI. Each `mpsd` Pod publishes readiness and capacity directly on its own Node and enforces assignments through NVIDIA Multi-Process Service (MPS).
+KAI accounts for requests. Each `mpsd` Pod publishes readiness and capacity on its own Node and enforces assignments through NVIDIA Multi-Process Service (MPS).
+We propose advertising the minimum reservable SM chunk count across the Node's GPUs. [How memory-only workloads share a GPU with compute workloads](#sm-sharing) remains open.
 `metricsd` exposes [allocated compute per GPU](#monitoring) as `gpu_fractioning_gpu_compute_allocated_portion` with a [configurable name](#metric-name-override).
 
 ## Motivation
@@ -116,7 +117,7 @@ KAI and [fractiond's parser](../../../fractioning-manager/fractiond/internal/ann
   Pass `--shareable` as admitted. A partition can lend only when shareable and free of attached clients. [MPS defines](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#sm-partitions) `--max-chunks=0` as disabling borrowing.
 - Convert decimal digits directly to integer percentage points. `"0.5"` and `"0.50"` both mean 50.
   Reject excess precision, overflow and fractional chunks. `"2"` requires explicit SM mode.
-- With no new keys, retain memory-only admission and apply the [coexistence policy](#sm-sharing). Otherwise require memory and an explicit compute request.
+- Without a compute request or limit, retain memory-only admission. [KAI Alpha](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519) requires a memory fraction for compute requests. A container requesting both uses one MPS server. Memory limits apply independently of its compute allocation.
   Reject blank, unknown or disabled modes, limit-only input, limits below requests and user-supplied `shareable`.
   `fractiond` verifies `shareable` against the table.
 - Check the [63-character annotation name limit](https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations/) before mutation.
@@ -144,7 +145,7 @@ status:
 ```
 
 By default, memory-only Pods require `Ready=True`. Compute Pods require `Ready=True` and `ComputeReady=True`. SM placement also requires a positive count.
-Publish **reservable chunks per GPU**. Under the [proposed shared partition](#sm-sharing), subtract the chunks set aside for memory-only clients from each GPU’s physical total. The example assumes 8 physical chunks and 1 set aside, leaving 7. The size is open for review. Never subtract running compute requests or add borrowed chunks.
+Publish **reservable chunks per GPU**. For each assignable GPU, take MPS `Total Chunks` minus any chunks set aside for [memory-only clients](#sm-sharing). Publish the [minimum](#nodes-with-different-chunk-counts) of those results. Never subtract running compute requests or add borrowed chunks. The example assumes 8 physical chunks and 1 set aside, leaving 7. No reservation size has been agreed.
 
 ##### Candidate ComputeReady reasons
 
@@ -157,10 +158,9 @@ Publish **reservable chunks per GPU**. Under the [proposed shared partition](#sm
 | `False` | `CUDAVersionUnsupported` | The CUDA driver API is below 13.5. |
 | `False` | `GPUArchitectureUnsupported` | A GPU lacks a required compute capability. |
 | `False` | `MIGEnabled` | An assignable GPU has MIG enabled. |
-| `False` | `HeterogeneousGPUs` | Chunk counts differ where equality is required. |
 | `False` | `SMSharingDisabled` | The installation disables SM sharing. |
 | `False` | `RuntimeUnsupported` | The runtime cannot require the NRI plugin. |
-| `False` | `ChunkDiscoveryFailed` | An assignable GPU lacks a valid chunk count. |
+| `False` | `ChunkDiscoveryFailed` | An assignable GPU lacks a valid positive reservable count. |
 | `False` | `GPUInventoryMismatch` | MPS and the local inventory disagree on GPU identities. |
 | `False` | `ComputeProbeFailed` | A local check failed without a more specific reason. |
 | `False` | `DaemonsNotReady` | A required node daemon is unhealthy. |
@@ -181,14 +181,9 @@ A job needs two chunks per GPU. A has three free. B has one free and two releasi
 
 #### Nodes with different chunk counts
 
-Apply this policy to **reservable** counts after subtracting any shared partition. Assume 16, 16, 12 and 12 reservable chunks and all other checks pass.
+**Proposed, pending KAI agreement.** Keep `ComputeReady=True` when counts differ but all are positive and other checks pass. [KAI Alpha](https://github.com/kai-scheduler/KAI-Scheduler/blob/b4078df126895266c2b1dda50fc428fd4d182422/docs/developer/designs/gpu-compute-fractions/README.md#capability-discovery) assumes equal counts. Publishing the minimum preserves a single value per Node. Requiring equal counts would disable both modes even for a one-chunk difference.
 
-| Policy | Benefit | Cost |
-|---|---|---|
-| **Prefer equal counts** per [KAI Alpha](https://github.com/kai-scheduler/KAI-Scheduler/blob/b4078df126895266c2b1dda50fc428fd4d182422/docs/developer/designs/gpu-compute-fractions/README.md#capability-discovery) | The advertised count matches every GPU on the node. | Remove the count and set `ComputeReady=False` (`HeterogeneousGPUs`). Both modes become unavailable. |
-| Publish the minimum across all assignable GPUs | Keep both modes eligible. KAI safely reserves up to 12 per GPU without a UUID map. | Only 48 of 56 chunks are schedulable. Equal counts do not imply equal performance. Requires KAI agreement. |
-
-Both options preserve memory readiness. Validate borrowing of any unadvertised capacity before promising it.
+For GPUs with 8 and 9 physical chunks, setting aside 1 on each leaves 7 and 8. Advertise 7 for both. KAI can reserve 14 of the 15 remaining chunks. If any count is missing or nonpositive, withhold the annotation and set `ComputeReady=False`. Memory readiness is independent.
 
 #### Metric name override
 
@@ -206,7 +201,7 @@ The operator passes the override to `metricsd` through `--metric-name-gpu-comput
 
 1. **Health.** Preserve the [existing readiness rule](../../../operator/internal/common/daemonmgr/status.go#L17). Check MPS and the local `fractiond` Pod, including its optional metrics sidecar. Use authenticated local checks with timeouts, independent of Node readiness. Set `Ready=True` only when all required daemons are healthy.
 2. **Compute.** Each [MPS start](../../../fractioning-manager/mpsd/internal/supervisor.go) invalidates prior results. Check the full driver version, CUDA driver API ≥ 13.5 and MIG off via NVML. Require `supportSmSharing` and a qualified r620 or later build that passes the [SM isolation and reclaim tests](#hardware-validation). A driver major version alone is insufficient. Compute failures alone leave [r615 memory support](../../../pkg/driverinfo/driver.go) intact.
-3. **Capacity.** Match MPS `device list` by UUID to all assignable GPUs. Read `Total Chunks` per device. Verify the [default partition](#sm-sharing) before advertising capacity. Require a positive remainder on every GPU and apply the [mixed GPU policy](#nodes-with-different-chunk-counts).
+3. **Capacity.** Match MPS `device list` by UUID to all assignable GPUs. Verify any configured default partition before subtracting its size. Require positive reservable capacity on every GPU before publishing the [minimum](#nodes-with-different-chunk-counts).
 4. **Publish.** On daemon or compute failure, set `ComputeReady=False` with a reason and remove the count. After recovery, write the count, recheck `Ready=True` and the MPS generation, then publish `ComputeReady=True` last. Use resource-version preconditions, preserve unrelated fields and skip unchanged writes. Retry conflicts with jittered backoff.
 
 Withdraw compute readiness and drain before changing capacity. Unexpected changes block new allocations pending drain and revalidation.
@@ -216,7 +211,7 @@ Withdraw compute readiness and drain before changing capacity. Unexpected change
 Keep both DaemonSets. The proposed transport is a private Unix socket in a dedicated `hostPath` directory shared by the two daemon Pods on each node. Keep it outside workload mounts.
 `fractiond` sends typed `Ensure`, `Release` and `Reconcile` requests to `mpsd` over this socket. As the MPS supervisor, `mpsd` can serialize resource changes and coordinate recovery after a restart. It rejects raw commands.
 
-Start the shared server in advance. For SM requests, limit work in the Node Resource Interface (NRI) create callback to per-container partition and namespace setup and verification, subject to measured latency. For weighted requests, prefer preparing the server after binding and before container creation. The early trigger is open. Server startup can delay other commands. Bound the wait, reject unverified starts and clean up abandoned preparations.
+Start shared servers in `mpsd` before clients attach. Creating a server is asynchronous and can stall other commands. Keep server startup outside the Node Resource Interface (NRI) create callback. For SM requests, allow only per-container partition and namespace setup and verification within the measured callback budget. For weighted requests, prepare the server after binding and before container creation. The trigger is open. Bound the wait, reject unverified starts and clean up abandoned preparations.
 
 1. In the [create callback](../../../fractioning-manager/fractiond/internal/plugin.go#L460), validate compute keys before memory defaults or early returns. Require valid memory, policy and distinct assigned GPUs even on direct binds. Accept UUIDs, qualified CDI names and unambiguous indices. Reject wildcards.
 2. Key allocations by Pod UID and container name, plus GPU UUID for partitions. Bind operations to runtime container ID and MPS generation. Hash identities into stable names. Reuse verified matches and reject conflicting attempts.
@@ -227,15 +222,17 @@ Start the shared server in advance. For SM requests, limit work in the Node Reso
 
 #### SM sharing
 
-A server tracks partitions per GPU. Never mix an unpartitioned client with partitioned clients on the same server and GPU. A new unpartitioned client can fail to attach. With an unpartitioned client attached, require the driver to reject the first partition. Older builds may allow it and leave the existing client overlapping reserved SMs.
+MPS tracks partitions per server and GPU. Once a partition exists, an unpartitioned client on that server cannot create a CUDA context on that GPU. In the reverse order, fixed drivers reject the first partition while an unpartitioned client is attached. Older builds can allow overlapping SM use.
+
+The [KAI proposal](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4999100859) expects memory-only clients to use the remaining SMs. MPS does not assign those SMs automatically. The placement policy is open.
 
 | Memory-only placement | Benefit | Cost |
 |---|---|---|
-| **Proposed** · One default partition per GPU on `shared` | Preserves continuous SM reservations for compute clients in either start order. | Reduces advertised capacity even when unused. Memory-only clients share a fixed pool. |
+| One default partition per GPU on `shared` | Preserves continuous SM reservations for compute clients in either start order. | Reduces advertised capacity even when unused. Memory-only clients share a fixed pool. |
+| Two servers under one node daemon, one for memory-only clients and one for SM partitions | Both servers can span multiple GPUs. Either client type can start first without setting aside chunks. | On a busy GPU the servers take turns. SM reservations hold only during the partitioned server’s turn. This conflicts with KAI’s one-mode-per-GPU policy and continuous SM guarantees. |
 | Separate GPUs under the same daemon | Keeps full capacity on compute GPUs. | KAI must enforce separation in both arrival orders. Less placement flexibility. |
-| Separate servers on one GPU | No chunks set aside. | Servers take turns, interrupting SM guarantees and mixing modes that KAI currently separates. |
 
-Before clients attach, create the first partition on each GPU and bind it to `shared/default`. Keep borrowing and lending off for this pool initially. Route memory-only SM clients there. Exclude CUDA Graphs with SM load balancing from Alpha. Validate graph workloads with fixed partitions separately.
+If using a default partition, create it on each GPU before clients attach, bind it to `shared/default` and route memory-only SM clients there. Keep borrowing and lending off for this pool initially. Exclude CUDA Graphs with SM load balancing from Alpha. Validate graph workloads with fixed partitions separately.
 
 For each compute container, create a partition per assigned GPU with the [parsed settings](#compute-units-and-parsing). After the first partition, other partitions can remain busy during creation and deletion. Verify `server list` reports `ready` and `sm-partition list --all` reports `created` with the expected policy. Delete only unused partitions after clearing all namespace references.
 
@@ -252,7 +249,7 @@ Use `namespace set` before attachment. Verify each device mapping and mount only
 
 Set the base time policy before creating any server. Create one server per weighted container restricted to its assigned UUIDs via `--allowed-devices`. For `"0.29"`, set `--timeslice-pct=29` before attaching clients. [MPS scales turn length](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#weighted-timeslicing) and can reject turns below the device minimum. Creation returns before readiness. Verify `ready`, weight and device list before connection.
 
-An unweighted server gets a full base turn. With two busy servers, weights 29 and 100 give the first roughly `29 / 129 ≈ 22.5%` of turn time. Clients on one server split its turn. Idle servers yield time to others. KAI cannot promise a fixed leftover split. Mixing improves placement flexibility. Separating weighted workloads by GPU avoids competition with full-length turns.
+An unweighted server gets a full base turn. With two busy servers, weights 29 and 100 give the first roughly `29 / 129 ≈ 22.5%` of turn time. Clients on one server split its turn. Idle servers yield time to others. This differs from [KAI’s proposed leftover split](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4950742858). Mixing improves placement flexibility. Separating weighted workloads by GPU avoids competition with full-length turns.
 
 ### Failure behavior and recovery
 
@@ -288,19 +285,20 @@ Extend the [container mapping](../../../fractioning-manager/common/mapping/fssto
 - **Parsing.** Share fixtures for modes, defaults, boundaries, key lengths, device formats and admission mutations.
 - **Metrics.** Verify per-GPU totals in both modes, idle and memory-only workloads, release and resync. Test default, custom, blank, invalid and duplicate names through the operator and exporter.
 - **Publication.** Test stale generations, sidecar failures, concurrent updates and writer handoff. Reject cross-node or unrelated writes. Crash `mpsd` during publication and interrupt API access.
-- **Capacity.** Verify the default partition is subtracted once per GPU, including after restart. Reject zero remaining capacity. Check the mixed-count policy and the physical denominator in metrics.
+- **Capacity.** For GPUs with 8 and 9 chunks, expect 8 without a default partition and 7 with one chunk reserved per GPU, including after restart. Check that missing or zero capacity blocks compute. Metrics still use each GPU’s physical count.
 - **Scale.** Simulate 20,000 nodes. Measure rollout bursts, retries and stale readiness duration. Expect no writes for unchanged state.
 - **[Cluster](../../../test/e2e).** Verify release ordering, rollback, metrics cleanup, version skew and memory compatibility. Measure server cost and p99 setup time against the NRI deadline.
 - **[Fake MPS](../../../hack/fake-mps/main.go).** Fail GPU two, lose replies and replay old cleanup during restarts. Check for leaks, double allocation and deletion of live routes.
 
 #### Hardware validation
 
-Datacenter testing is pending. Record GPU, chunks, driver, CUDA, runtime, toolkit and MPS flags.
+Datacenter testing is pending. Start qualification with mainline 620.92 or later 620.x builds and 630.31 or later 630.x builds for the first-partition and SM reclaim fixes. Verify the behavior on each build before enabling compute. Record GPU, chunks, driver, CUDA, runtime, toolkit and MPS flags.
 
 | Risk | Required evidence | If it fails |
 |---|---|---|
 | Memory limits | Verify limits per cgroup on both compute paths and for memory-only clients. Test both start orders on one GPU and on different GPUs under one daemon. | Block the failing configuration. |
-| SM isolation | Verify the default partition precedes clients. Reject first partition creation next to an unpartitioned client. Add and delete other partitions while neighbors run. Check for overlap on [older builds](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4982477390). | Exclude unsafe driver builds. |
+| SM isolation | Test both start orders. Verify any default partition precedes clients. Reject first partition creation next to an unpartitioned client on the same server. Add and delete unused partitions while neighbors run. Check for overlap on [older builds](https://github.com/kai-scheduler/KAI-Scheduler/pull/2519#discussion_r4982477390). | Exclude unsafe driver builds. |
+| Separate servers | Run both client types in both start orders on one GPU. Measure turn sharing under contention. Repeat on different GPUs under the same daemon. | Require a default partition or separate GPUs if continuous SM reservations are required. |
 | Reclaim | Attach a new fixed partition while its SMs are borrowed. Verify no overlap, no indefinite wait under continuous launches and completion of in-flight work. Test CUDA Graphs with load balancing separately. | Exclude unsupported combinations. |
 | Startup | Measure p99 from creation through readiness for concurrent, multi-GPU and cold starts. Include live partition creation, command stalls and NRI timeouts. | Move slow setup outside the callback. |
 | Bypass | Test both selectors across processes and GPUs with conflicting variables and alternate sockets. | Reject unsafe routing. |
@@ -323,12 +321,14 @@ We ruled out running the MPS CLI in `fractiond`. It would avoid a local RPC, but
 
 ## Appendix
 
-### Questions for KAI Scheduler
+### Open decisions for Product and KAI
 
-1. **Node API.** Can we finalize `ComputeReady`, `sm-chunks-per-gpu` and the [mixed-count policy](#nodes-with-different-chunk-counts)? How many chunks should the default partition reserve, or should KAI separate GPUs?
-2. **Binding.** When can we reliably prepare weighted servers after binding, before the NRI create callback?
-3. **Coexistence.** Will KAI accept [relative server weights](#weighted-time-slicing) for mixed workloads or separate weighted and unweighted workloads by GPU?
-4. **Failure recovery.** Who handles a failed allocation after binding? When should a retry on the same node give way to rescheduling, and who triggers it?
+1. **Node API.** Can KAI accept `ComputeReady` and the [minimum reservable count](#nodes-with-different-chunk-counts) in `sm-chunks-per-gpu`?
+2. **SM guarantees.** Must reservations remain continuous? If so, how many chunks should [the default partition](#sm-sharing) reserve, or should KAI separate GPUs? Otherwise, can KAI allow two servers to take turns on one GPU?
+3. **Compute-only requests.** Keep the Alpha memory prerequisite or define how KAI accounts for memory when omitted?
+4. **Time-slicing.** Accept [relative server weights](#weighted-time-slicing) for mixed workloads or separate weighted and unweighted workloads by GPU?
+5. **Binding.** Which signal reliably identifies assigned GPU UUIDs after binding and before the NRI create callback?
+6. **Failure recovery.** Who retries a failed allocation after binding, and when should that component trigger rescheduling?
 
 ### Implementation issues to open
 
