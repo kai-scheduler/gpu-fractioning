@@ -13,6 +13,9 @@ SPDX-License-Identifier: Apache-2.0
   - [Goals](#goals)
   - [Non-goals](#non-goals)
 - [Proposal](#proposal)
+  - [API changes](#api-changes)
+  - [Component and communication changes](#component-and-communication-changes)
+  - [Risks and mitigations](#risks-and-mitigations)
 - [Design details](#design-details)
   - [Pod API](#pod-api)
   - [Node API](#node-api)
@@ -20,6 +23,7 @@ SPDX-License-Identifier: Apache-2.0
   - [Node-local RPC](#node-local-rpc)
   - [Allocation lifecycle](#allocation-lifecycle)
   - [Failure behavior and recovery](#failure-behavior-and-recovery)
+  - [Security](#security)
   - [Deployment and rollback](#deployment-and-rollback)
   - [Monitoring](#monitoring)
 - [Alternatives](#alternatives)
@@ -45,34 +49,73 @@ Compute-only requests, live resizing, unequal per-device requests, compute quota
 
 ## Proposal
 
-Keep the operator, both DaemonSets and the optional metrics sidecar. No new CRD, scheduler RPC or BindRequest field.
+### API changes
 
-| Owner | Responsibility |
+The proposal adds three Pod annotations, one Node annotation, one Node condition type and one optional field on `GpuFractioningConfig`. KAI continues to use Kubernetes objects. No new CRD, BindRequest field or direct scheduler RPC is required.
+
+| Interface | Proposed change | Writer → reader |
+|---|---|---|
+| [Pod annotations](#pod-api) | **New** `gpu-compute.request` and optional `gpu-compute.limit`. Existing `gpu-compute.mode` selects the units. | Workload author → KAI and `fractiond` |
+| [Pod lending](#pod-api) | **New** `gpu-compute.shareable` for SM requests. Preserve the user’s choice or write the default. | GPU-fractioning admission → `fractiond` → `mpsd` |
+| [Pod startup](#pod-api) | **New use of an existing NRI annotation** to require the gpu-fractioning plugin. | GPU-fractioning admission → runtime validator |
+| [Node](#node-api) | **New** `ComputeReady` condition and `sm-chunks-per-gpu` annotation. The existing `Ready` condition changes writer on compute-managed nodes. | `mpsd` → KAI. Operator fallback on prolonged failure. |
+| [Monitoring](#monitoring) | **New** allocated-compute gauge and `gpuComputeAllocatedPortion` name override in the existing CR, Helm, CLI and environment. | Cluster administrator → `metricsd` → Prometheus |
+
+### Component and communication changes
+
+The operator, two DaemonSets and optional `metricsd` sidecar stay in place. The new admission webhooks, gRPC client and server run inside existing components.
+
+| Existing component | New responsibility and communication |
 |---|---|
-| KAI | Admit compute requests, reserve and release capacity per GPU, assign devices and bind. |
-| Operator | Deploy the daemons, admit gpu-fractioning settings, coordinate upgrades and clean up. |
-| `fractiond` | Validate runtime input, obtain a verified endpoint through the Node Resource Interface (NRI) callback and report exits. |
-| `mpsd` | Publish local capability and own MPS resources, verification and recovery. |
-| `metricsd` | Export [allocated compute](#monitoring) separately from utilization. |
+| Operator | Host mutating and validating admission webhooks behind a TLS Service. The API server sends Pod admissions and scoped Node writes. Watch `mpsd` Pod health for [targeted recovery](#node-api). |
+| `fractiond` | Act as the [node-local gRPC client](#node-local-rpc) during NRI callbacks. Report runtime state, inject verified routes and stop affected containers through CRI. |
+| `mpsd` | Host the gRPC service, watch locally bound Pods via the Kubernetes API and publish Node status and capacity. Manage partitions, namespaces and weighted servers through a new internal `mpscontrol` wrapper around the NVIDIA CLI. |
+| `metricsd` | Export verified allocations per GPU alongside existing metrics. |
+
+### Risks and mitigations
+
+A failed supervisor can leave stale Node status. Block unverified starts locally and withdraw readiness after a grace period. A missing client pipe can let CUDA bypass MPS after launch. [Require attachment enforcement](#failure-behavior-and-recovery) before enabling compute.
 
 ## Design details
 
 ### Pod API
 
-Use Pod annotations or a Job’s `spec.template.metadata.annotations`. This worker reserves two chunks on each GPU, can borrow two more and never lends its own.
+Use Pod annotations or a Job’s `spec.template.metadata.annotations`. All annotation values are strings. Each example uses the default annotation prefix for a container named `worker`.
+
+**SM sharing after admission.** The worker reserves two chunks, can borrow two more and never lends its own. Users may omit `shareable`. Admission supplies the NRI requirement.
 
 ```yaml
 metadata:
   annotations:
+    # Existing API — Kubernetes quantity strings ≥ 1 MiB. Limit ≥ request.
     nvidia.com/container.worker.gpu-memory.request: "8Gi"
     nvidia.com/container.worker.gpu-memory.limit: "16Gi"
+    # Existing API — enum string "sm-sharing" or "time-slicing" (default).
     nvidia.com/container.worker.gpu-compute.mode: "sm-sharing"
+    # New API — string encoding a positive int64 count of SM chunks.
     nvidia.com/container.worker.gpu-compute.request: "2"
+    # New API — optional string encoding an int64 chunk cap ≥ request.
     nvidia.com/container.worker.gpu-compute.limit: "4"
+    # New API — SM only. Boolean string "true" or "false" written by admission.
     gpu-fractioning.nvidia.com/worker.gpu-compute.shareable: "false"
+    # Existing NRI API — admission adds "gpu-fractioning" to a JSON array of plugin names.
+    required-plugins.noderesource.dev/container.worker: '["gpu-fractioning"]'
 ```
 
-**KAI input.** The existing mode determines the units of the new `request` and `limit`. Only an absent mode defaults to `time-slicing`. One fractional container must hold both the compute request and memory fraction. Accept existing memory request or limit and legacy `gpu-fraction` or `gpu-memory`. No whole-GPU companion. Apply the same values on each device selected by `gpu-fraction-num-devices`. Mode alone remains memory-only.
+**Weighted time-slicing before admission.** The same request key now sets turn length. Compute limit and lending are forbidden.
+
+```yaml
+metadata:
+  annotations:
+    # Existing API — Kubernetes quantity string of at least 1 MiB.
+    nvidia.com/container.worker.gpu-memory.request: "8Gi"
+    # Existing API — enum string "sm-sharing" or "time-slicing" (default).
+    nvidia.com/container.worker.gpu-compute.mode: "time-slicing"
+    # New API — decimal weight string "0.01" to "0.99" in steps of 0.01.
+    nvidia.com/container.worker.gpu-compute.request: "0.29"
+```
+
+**KAI input.** Only an absent mode defaults to `time-slicing`. One fractional container must hold both the compute request and memory fraction. Accept existing memory request or limit and legacy `gpu-fraction` or `gpu-memory`. No whole-GPU companion. Apply the same values on each device selected by `gpu-fraction-num-devices`. Mode alone remains memory-only.
 
 | Mode | Request | Limit | Proposed default `shareable` | MPS settings per device |
 |---|---|---|---|---|
@@ -85,7 +128,7 @@ Parse chunks as positive decimal `int64` integers using digits only. A limit cap
 
 **Proposed lending key.** Use `gpu-fractioning.nvidia.com/<container>.gpu-compute.shareable` because the [merged KAI API](https://github.com/kai-scheduler/KAI-Scheduler/blob/098edd1deeef37aebe83f6fbd3629311d88f92cb/docs/developer/designs/gpu-compute-fractions/README.md#kai--gpu-fractioning-api) reserves `nvidia.com/container.` suffixes. Accept only `"true"` or `"false"` for the SM requester. **GPU-fractioning writes the effective annotation on the Pod** at creation, preserving a user choice or applying the table default. Lending and borrowing are [independent](https://docs.nvidia.com/deploy/mps/620/mpsv3-interface.html#sm-partition-load-balancing). KAI ignores lending.
 
-**Admission.** KAI freezes request and limit but leaves mode mutable. The operator hosts mutating and validating admission webhooks behind a TLS Service. For compute Pods, default missing SM lending and add the required NRI plugin in both modes. Validate final values and protect effective mode, memory, lending and plugin requirements on UPDATE. Reject exemptions, user device assignments and direct `nodeName` placement. Only the configured KAI binder may set `nvidia.com/container.<container>.gpus.devices` and translate legacy memory before binding. Freeze both thereafter. Reject incomplete binder patches and unauthorized binds. Restrict `pods/binding` via RBAC. Match relevant old and new objects, fail closed and preserve memory-only input.
+**Admission.** KAI freezes request and limit but leaves mode mutable. For compute Pods, the mutating webhook defaults missing SM lending and adds the required NRI plugin in both modes. The validating webhook checks final values and protects mode, memory, lending and plugin requirements on UPDATE. Reject exemptions, user device assignments and direct `nodeName` placement. Only the configured KAI binder may set `nvidia.com/container.<container>.gpus.devices` and translate legacy memory before binding. Freeze both thereafter. Reject incomplete binder patches and unauthorized binds. Restrict `pods/binding` via RBAC. Match relevant old and new objects, fail closed and preserve memory-only input.
 
 ### Node API
 
@@ -94,14 +137,18 @@ KAI reads the built-in Node’s condition statuses. Memory requires `gpu-fractio
 ```yaml
 metadata:
   annotations:
+    # New API — positive integer string. Minimum physical chunks per assignable GPU.
     gpu-fractioning.nvidia.com/sm-chunks-per-gpu: "8"
 status:
   conditions:
+    # Existing API — condition type string. On compute-managed nodes mpsd publishes it.
     - type: gpu-fractioning.nvidia.com/Ready
-      status: "True"
-      reason: AllDaemonsReady
+      status: "True"  # Enum string "True", "False" or "Unknown".
+      reason: AllDaemonsReady  # String identifying daemon health or the failure.
+    # New API — condition type string, fixed for both compute modes.
     - type: gpu-fractioning.nvidia.com/ComputeReady
-      status: "True"
+      status: "True"  # Enum string "True", "False" or "Unknown".
+      # New API — reason string from the status-specific table below.
       reason: ComputeFractionsSupported
 ```
 
@@ -109,7 +156,7 @@ status:
 
 **Qualification.** Preserve existing `Ready` checks for the daemon Pods, including the optional sidecar. At startup and on driver, runtime, inventory or MPS changes, verify [cgroup accounting](https://docs.nvidia.com/deploy/mps/620/mpsv3-memory-partitioning.html) for compute. Require CUDA driver API ≥13.5, [Ampere or newer](https://docs.nvidia.com/deploy/mps/620/when-to-use-mps.html), MIG off, `supportSmSharing`, NRI enforcement, the [attachment guarantee](#failure-behavior-and-recovery) and a base time policy qualified for 1% weights. Candidate driver floors are **620.92 on mainline R620** and **630.31 on R630** for isolation, reclaim and multi-GPU startup fixes. Enable only GPU, build, runtime and policy combinations that passed the [release gates](#validation-and-release-gates).
 
-**Provisional reasons.** Use `message` for details. Probe reasons refer to local verification, including the base policy check. No probe annotation or live workload test is required. A confirmed failure takes precedence over missing evidence.
+**Proposed `ComputeReady` reason values.** Use the optional free-text string `message` for details. Probe reasons refer to local verification, including the base policy check. No probe annotation or live workload test is required. A confirmed failure takes precedence over missing evidence.
 
 | Status | Reasons |
 |---|---|
@@ -119,9 +166,11 @@ status:
 | False · health | `ComponentNotReady`, `MPSRecovering`, `ReconciliationFailed`, `CapacityChanged` |
 | Unknown | `ProbePending`, `ProbeStale`, `ProbeUnavailable` |
 
-**Publication.** Move `Ready` from the [operator](../../../operator/internal/controller/gpufractioningconfig_controller.go#L435) to `mpsd` on NVIDIA nodes configured for compute. The operator authorizes the scheduled `mpsd` Pod via the internal Node annotation `gpu-fractioning.nvidia.com/publisher-pod-uid`. Grant independently of readiness and `fractiond`. `mpsd` waits for authorization before [driver labeling](../../../fractioning-manager/mpsd/cmd/main.go#L55-L61). On sustained health loss, deletion, upgrade or replacement, revoke the UID, mark both conditions `Unknown`, then remove capacity. Retain the driver label. Reauthorize the active Pod after rechecking ownership. Use resource-version preconditions on every update. Revalidate on conflicts. Reject unverified starts locally even when the Node is stale.
+**Publication.** On compute-managed nodes, `mpsd` holds the [node lock](#node-local-rpc) and publishes both conditions and capacity directly. Startup and restart require no operator grant. Preserve early [driver labeling](../../../fractioning-manager/mpsd/cmd/main.go#L55-L61). Keep the [existing operator path](../../../operator/internal/controller/gpufractioningconfig_controller.go#L435) for legacy nodes only.
 
-`mpsd` clears compute readiness before removing the count. After recovery publish capacity, recheck ownership, health and generation, then publish `ComputeReady=True` last. Drain on capacity changes. Preserve unrelated fields, skip unchanged writes and retry conflicts with jitter.
+Clear compute readiness before withdrawing capacity. Drain on capacity changes. After recovery, `mpsd` publishes verified capacity, rechecks health and MPS generation, then sets `ComputeReady=True` last. Both writers preserve unrelated fields, skip unchanged writes, require the Node resource version and revalidate on conflict.
+
+**Operator fallback.** Watch managed `mpsd` Pods. On readiness loss or deletion, queue only the affected node. After a grace period, read the Node and recheck for a healthy instance before each patch. Cancel on recovery or replacement by a healthy Pod. If still unavailable, mark both conditions `Unknown`, then remove the count. Keep the driver label. Deduplicate by node, bound concurrency and rebuild outstanding checks on operator startup. A recovered `mpsd` reconciles local health against published state to correct racing updates.
 
 ### Placement and MPS routing
 
@@ -146,7 +195,16 @@ KAI charges memory separately and excludes burst. Releasing resources cannot fun
 
 ### Node-local RPC
 
-Today both daemons mount `/run/nvidia-mps` for client routing. Add a separate versioned gRPC service using Protocol Buffers over `/run/gpu-fractioning/ipc/mpsd.sock`. Mount it only in the two daemon containers via a dedicated [parent `hostPath` directory](../../../operator/internal/fractioningmanager/components/fractiond/fractiond.go#L292-L301) with `DirectoryOrCreate` so either can start first. No PVC or service discovery.
+**New internal API.** `fractiond` is the gRPC client. `mpsd` serves a versioned Protocol Buffers API over the Unix socket `/run/gpu-fractioning/ipc/mpsd.sock`.
+
+| RPC | Direction | Purpose |
+|---|---|---|
+| `EnsureAllocation` | `fractiond` → `mpsd` | Verify the assignment and return the client route or block the start. |
+| `ReleaseAllocation` | `fractiond` → `mpsd` | Release one runtime attempt and protect newer attempts. |
+| `Reconcile` | `fractiond` → `mpsd` | Compare the runtime snapshot with bound Pods and live MPS resources. |
+| `WatchRevocations` | `fractiond` ↔ `mpsd` | Stream NRI health to `mpsd` and termination requests back to `fractiond`. |
+
+Keep this socket separate from the existing `/run/nvidia-mps` client path. Mount it only in the two daemon containers via a dedicated [parent `hostPath` directory](../../../operator/internal/fractioningmanager/components/fractiond/fractiond.go#L292-L301) with `DirectoryOrCreate` so either can start first. No PVC or service discovery.
 
 - `mpsd` owns the listener under an exclusive node lock. Verify stale ownership before unlinking. On shutdown drain within a deadline, close and unlink the owned socket, then release the lock.
 - Keep `fractiond` tokenless and follow its [CRI client pattern](../../../fractioning-manager/fractiond/internal/audit/cri_stopper.go#L105-L150). Reuse the connection, reconnect with backoff outside callbacks and close on exit. A transport loss preserves MPS resources. Authenticate peers, restrict directory permissions and reject raw commands or incompatible versions.
@@ -159,7 +217,7 @@ An operator-rendered setting enables this protocol in both daemons on compute-ma
 2. **EnsureAllocation.** In [`CreateContainer`](../../../fractioning-manager/fractiond/internal/plugin.go#L460), `fractiond` validates compute keys before early exits. All fractional starts require local verification. A memory-only request registers an occupancy claim without creating compute resources. Require valid memory, the admitted policy and distinct assigned devices. Resolve UUIDs, qualified CDI names or unambiguous indices. Reject wildcards. Pass Pod and sandbox IDs, container name, runtime ID, GPUs and policy. `mpsd` checks the binding and serializes claims per GPU in stable UUID order.
 3. **Launch.** For compute, return only a verified [client directory](https://docs.nvidia.com/deploy/mps/620/mpsv3-namespaces.html#namespace-routing) and generation for the complete GPU set. Mount it at `/tmp/nvidia-mps`, set `CUDA_MPS_PIPE_DIRECTORY` and preserve memory and device injection. Never expose the pipe root or management sockets.
 4. **ReleaseAllocation.** NRI `StopContainer` or `RemoveContainer` releases an attempt. Retain verified resources for a restarting container in the same live sandbox. On terminal Pod, sandbox removal or supersession, confirm exit and detachment, clear namespace references and remove private resources. Ignore stale releases and retain shared servers.
-5. **Reconcile.** On reconnect, NRI `Synchronize` and periodically, compare assigned Pods, runtime containers, pending claims and MPS inventory. An incomplete snapshot cannot authorize deletion.
+5. **Reconcile.** At startup, on reconnect, on NRI `Synchronize` and periodically, `mpsd` compares bound Pods, runtime containers reported by `fractiond` and live MPS servers, namespaces, partitions and clients. Rebuild claims in memory before accepting starts. Incomplete observations block affected starts, reuse and cleanup.
 
 | State when NRI arrives | Action |
 |---|---|
@@ -171,13 +229,13 @@ An operator-rendered setting enables this protocol in both daemons on compute-ma
 
 **Deadlines.** Set a [short RPC budget](https://grpc.io/docs/guides/deadlines/) below the NRI timeout. On pending, timeout or lost reply fail creation without looping, even with `failOpen=true`. Preparation has its own deadline and continues only while the binding is valid. [Kubelet retries](https://github.com/kubernetes/kubernetes/blob/v1.35.0/pkg/kubelet/pod_workers.go#L1417-L1430) may use a new container ID. A slow attempt alone does not invalidate the node.
 
-**Ownership.** Key allocations by Pod UID and container name, partitions also by GPU UUID. Pin assignment and sandbox when known. Derive stable names. Journal intent on private node storage before acting. Persist resource IDs, runtime attempt and MPS generation before acknowledging. Reconcile uncertain effects before replay. Coalesce watch and RPC work. Reuse only verified matches after confirming the old attempt inactive. Clean up abandoned preparations and missed releases.
+**Ownership.** Derive private server and namespace names from Pod UID and container name. Include the GPU UUID for partitions. Coalesce watch and RPC work in memory. After an interrupted operation, query MPS before retrying. Verify the binding, sandbox, runtime attempt, GPU assignment and policy before reuse. Delete only confirmed orphaned resources owned by gpu-fractioning after detachment.
 
 ### Failure behavior and recovery
 
-**NRI.** Require `required-plugins.noderesource.dev/container.worker: '["gpu-fractioning"]'` for both compute modes. Merge effective existing requirements, reject exemptions and match the [registered name](../../../fractioning-manager/fractiond/internal/plugin.go#L36). The [validator](https://github.com/containerd/nri/blob/v0.12.5/plugins/default-validator/default-validator.go#L239-L291) checks presence. Also require a runtime policy that [fails requests on plugin loss or timeout](https://github.com/containerd/nri/blob/v0.12.5/pkg/adaptation/plugin.go#L964-L983). Verify the exact runtime, NRI policy and annotation propagation with negative tests before enabling compute. On compute-managed nodes enforce plugin presence for memory-only starts too, using node-local runtime policy with a bootstrap exception for system daemons. Reject a runtime that cannot protect both routes.
+**NRI.** Require the [plugin annotation](#pod-api) for both compute modes. Merge effective existing requirements, reject exemptions and match the [registered name](../../../fractioning-manager/fractiond/internal/plugin.go#L36). The [validator](https://github.com/containerd/nri/blob/v0.12.5/plugins/default-validator/default-validator.go#L239-L291) checks presence. Also require a runtime policy that [fails requests on plugin loss or timeout](https://github.com/containerd/nri/blob/v0.12.5/pkg/adaptation/plugin.go#L964-L983). Verify the exact runtime, NRI policy and annotation propagation with negative tests before enabling compute. On compute-managed nodes enforce plugin presence for memory-only starts too, using node-local runtime policy with a bootstrap exception for system daemons. Reject a runtime that cannot protect both routes.
 
-**Health and revocation.** `fractiond` opens a bidirectional `WatchRevocations` stream and reports NRI registration and synchronization. Registration loss or stream loss beyond a grace period sets both conditions to `False` with `ComponentNotReady`. Block unverified starts immediately. `mpsd` journals affected attempt IDs and generations, blocks those routes and replays revocations until exit is confirmed. `fractiond` verifies identity and [stops survivors through CRI](../../../fractioning-manager/fractiond/internal/audit/cri_stopper.go#L86-L103) outside NRI. Enable the CRI socket for this path. Block affected starts if either daemon is unavailable.
+**Health and revocation.** `fractiond` reports NRI registration and synchronization over `WatchRevocations`. Block unverified starts immediately. Prolonged registration or stream loss sets both conditions to `False` with `ComponentNotReady`. On each reconciliation, `mpsd` identifies running attempts whose MPS route was lost or whose server continuity cannot be verified. Block those routes and request termination until exit is confirmed. `fractiond` rechecks the exact container ID and [stops survivors through CRI](../../../fractioning-manager/fractiond/internal/audit/cri_stopper.go#L86-L103) outside NRI. Enable the CRI socket for this path.
 
 **Attachment gap.** An NRI check precedes CUDA initialization. A missing pipe [can allow execution outside MPS](https://docs.nvidia.com/deploy/mps/620/architecture.html). This also affects retries inside a running process. Stopping clients after failure reduces exposure but cannot prevent a race. **Keep `ComputeReady=False` from the first release** until the driver or runtime enforces MPS attachment on every context creation, even after server loss. A namespace protects connected clients only.
 
@@ -185,28 +243,42 @@ An operator-rendered setting enables this protocol in both daemons on compute-ma
 |---|---|
 | One server | Block affected starts, stop affected workloads including retrying clients, confirm exit and remove stale entries. Rebuild only that server and its assignments before restarting clients. Attached clients can fail with CUDA 806. |
 | Control daemon | Treat all servers and clients as lost. On R620 stop survivors and wait for old servers to exit. R630+ can kill clients with SIGPIPE (141). Recreate daemon, settings, servers, partitions and namespaces. |
-| `mpsd` supervisor alone | Invalidate readiness. Verify ownership and reuse surviving MPS processes through the CLI. Confirm daemon loss before [removing its control socket](../../../fractioning-manager/mpsd/internal/supervisor.go#L158-L205). |
+| `mpsd` supervisor alone | Reconcile before creating resources. Reuse verified surviving servers. A matching name alone cannot prove the same server survived. Confirm daemon loss before [removing its control socket](../../../fractioning-manager/mpsd/internal/supervisor.go#L158-L205). |
 
-Recheck all affected routes before restoring readiness. KAI does not detect local failures after binding. Grant `mpsd` permission to emit warning Events and log the cause and affected Pod. Kubernetes retries according to workload policy. Persistent failure may need operator intervention.
+Recheck all affected routes before restoring readiness. During the grace period KAI may still bind Pods. Kubelet retries creation on the same node. Withdrawing readiness prevents further placements but cannot move bound Pods. Persistent failures may require intervention. Grant `mpsd` permission to emit warning Events and log the cause and affected Pod.
+
+### Security
+
+- Extend [daemon RBAC](../../../operator/charts/templates/daemon-clusterrole.yaml) for Node reads and patches. Scope Node admission to daemon writes. Match the projected token’s [Pod UID](https://github.com/kubernetes/kubernetes/blob/v1.28.0/staging/src/k8s.io/apiserver/pkg/authentication/serviceaccount/util.go#L119-L124) to a live, non-terminating Pod owned by the expected `mpsd` DaemonSet on the target node. Reject missing or ambiguous identity. Allow only the driver label on legacy nodes. On compute-managed nodes also allow the chunk annotation on `nodes` and the two gpu-fractioning conditions on `nodes/status`.
+- Filter the `mpsd` Pod watch by `spec.nodeName`. RBAC still allows cluster-wide reads. Grant get/list/watch only where that exposure is acceptable. Otherwise keep compute disabled pending a scoped alternative.
 
 ### Deployment and rollback
 
-- Extend [daemon RBAC](../../../operator/charts/templates/daemon-clusterrole.yaml) for Node reads, metadata and `nodes/status` patches. For local publication, admission must match the projected token’s [Pod UID](https://github.com/kubernetes/kubernetes/blob/v1.28.0/staging/src/k8s.io/apiserver/pkg/authentication/serviceaccount/util.go#L119-L124) to the active publisher and its assigned Node. Allow only condition updates on `nodes/status` and the count and driver label on `nodes`. For legacy nodes allow only the existing local label write. Reject missing identity, cross-node and unrelated changes. Only the operator may change the publisher UID.
-- Filter the `mpsd` Pod watch by `spec.nodeName`. RBAC still allows cluster-wide reads. Grant get/list/watch only where that exposure is acceptable. Otherwise keep compute disabled pending a scoped alternative.
 - Upgrade scheduler before compute admission. Install gpu-fractioning admission before KAI accepts compute. Recreate pre-existing compute Pods missing required annotations before enabling placement. Match prefixes. Verify TLS, trusted binder identity, runtime safeguards and compatible daemons before publication. Drain before changing endpoints, base policy, capacity or status owner. Preserve the [existing prerequisites](../../../README.md#prerequisites) for memory-only deployments.
 - Before disabling or downgrading, stop new compute admission and placement, withdraw compute readiness and capacity, then drain compute Pods. Remove pending compute requests before downgrading KAI. Stop the local writer before returning `Ready` to the operator. Clear owned fields on deselection or uninstall.
 
 ### Monitoring
 
-[`metricsd`](../../../fractioning-manager/metricsd/internal/metrics/exporter.go) emits `gpu_fractioning_gpu_compute_allocated_portion` once per shared GPU with `gpu_uuid` and `mode`. Sum verified requests once per GPU, excluding limits and loans. Divide SM chunks by physical chunks or weight points by 100. Reserving eight chunks on each GPU of an 8/9 node gives 1.0 and 0.889. Weights 25 + 50 read 0.75. Emit zero for memory-only sharing. Extend the [mapping](../../../fractioning-manager/common/mapping/fsstore/record.go) with generation and capacity, omit stale observations until resync and preserve per-Pod metrics.
+**New Prometheus gauge.** [`metricsd`](../../../fractioning-manager/metricsd/internal/metrics/exporter.go) emits `gpu_fractioning_gpu_compute_allocated_portion` once per shared GPU. Its value is a fraction from 0 to 1. Labels are `gpu_uuid` (GPU UUID string) and `mode` (`sm-sharing` or `time-slicing`). Sum verified requests once per GPU, excluding limits and loans. Divide SM chunks by physical chunks or weight points by 100. Reserving eight chunks on each GPU of an 8/9 node gives 1.0 and 0.889. Weights 25 + 50 read 0.75. Emit zero for memory-only sharing. Use the existing [metrics mapping](../../../fractioning-manager/common/mapping/fsstore/record.go) for reporting only. Omit stale observations until resync and preserve per-Pod metrics.
 
-Add [`spec.metricsAgent.metricNames.gpuComputeAllocatedPortion`](../../../api/v1alpha1/gpufractioningconfig_types.go#L161). Set Helm `metricsAgent.metricNames.gpuComputeAllocatedPortion=gpu_compute_allocated_portion` for KAI’s spelling. Pass `--metric-name-gpu-compute-allocated-portion` or `METRIC_NAME_GPU_COMPUTE_ALLOCATED_PORTION` standalone. Blank keeps the default. Reject invalid or duplicate names.
+**New configuration field.** Set [`spec.metricsAgent.metricNames.gpuComputeAllocatedPortion`](../../../api/v1alpha1/gpufractioningconfig_types.go#L161) on `GpuFractioningConfig`. For Helm values, omit the `spec` level.
+
+```yaml
+spec:
+  metricsAgent:
+    metricNames:
+      # New API — optional string. Use a unique Prometheus metric name.
+      # Omit or set "" for "gpu_fractioning_gpu_compute_allocated_portion".
+      gpuComputeAllocatedPortion: "gpu_compute_allocated_portion"
+```
+
+Standalone `metricsd` accepts the same string through the new flag `--metric-name-gpu-compute-allocated-portion` or environment variable `METRIC_NAME_GPU_COMPUTE_ALLOCATED_PORTION`. Reject duplicates and names outside the [existing metric name pattern](../../../fractioning-manager/metricsd/internal/metrics/exporter.go#L97).
 
 ## Alternatives
 
 | Choice | Benefit | Cost |
 |---|---|---|
-| Local publication with operator fallback (preferred) | Distributes healthy updates at 20,000 nodes | Needs write isolation and stale-writer protection |
+| Local publication with operator fallback (preferred) | No operator readiness writes during normal startup or restart | Requires scoped Node writes and a Pod watch. Placement can continue during the grace period |
 | Operator publishes from daemon reports | Centralizes Node permissions | Additional reporting and reconciliation load |
 | Prepare weighted servers after binding (preferred) | Overlaps startup with Pod creation | Needs watch permissions and deduplication |
 | NRI sandbox hint or on-demand only | Avoids broad Pod watches | Hints can be late or missed. Cold starts incur kubelet backoff |
@@ -221,15 +293,15 @@ Add [`spec.metricsAgent.metricNames.gpuComputeAllocatedPortion`](../../../api/v1
 | Scope | Required evidence before rollout |
 |---|---|
 | Admission and placement | Shared parser cases, defaulting and overrides, denied updates, legacy memory, version skew and both placement orders. Test admission outage, failed bind, delayed watch and direct binds. |
-| [Fake MPS](../../../hack/fake-mps/main.go) | Race the last server slot, callbacks and watch. Fail GPU two, lose replies and replay releases across restarts. Verify no leaks, double charges or premature reuse after delayed attachment, a lost revocation or sandbox restart. Test stale sockets, duplicate supervisors, partial snapshots and GPU switches. |
+| [Fake MPS](../../../hack/fake-mps/main.go) | Race the last server slot, callbacks and watch. Interrupt creation, release and revocation with restarts. Test lost replies, partial snapshots, delayed attachment, same-name server replacement, sandbox retries, stale sockets, duplicate supervisors and GPU switches. Verify no leaks, double charges, premature reuse or stops of replacement containers. |
 | Hardware on each supported branch | Repeat the multi-GPU 4 MiB readback in both directions. Test first and later partitions, deletion with references, borrowing, idle contexts, reclaim under load, CUDA Graphs, 1–4% and 99% turns, 25/50 fairness and idle redistribution. Measure memory headroom, context exhaustion and concurrent p99 latency. |
 | [Runtime and cluster](../../../test/e2e) | Enforce memory caps across Pods and processes on every route. Exercise [abrupt client termination](https://github.com/kai-scheduler/gpu-fractioning/issues/143), missing plugins, disconnects, timeouts, pipe loss before and after attach, server and daemon crashes, supervisor adoption and abandoned allocations. Reject any silent fallback. |
-| Operations | Test Node write isolation, publisher loss, capacity changes, 20,000-node update bursts, rollback, metric overrides, cleanup and resync. Record versions, UUIDs, policies and failure logs. |
+| Operations | At 20,000 nodes, measure rollout, isolated failure and mass outage. Verify zero operator readiness writes on quick restart, targeted invalidation on prolonged loss and safe recovery after delayed events or operator restart. Test Node write isolation, capacity changes, rollback, metric overrides, cleanup and resync. |
 
 ## Open integration questions
 
 - **KAI.** How will placement cap weighted containers per node, counting a multi-GPU container once? Agree on a single chunk key with [API #43](https://github.com/kai-scheduler/api/pull/43) and the time window for weighted entitlement.
 - **MPS and runtime.** How can we isolate the legacy endpoint and prevent fallback if a server disappears before CUDA attachment? How can one tenant’s contexts be bounded on a shared server?
-- **GPU-fractioning.** Set memory headroom, base policy, NRI and recovery deadlines from measurements. Confirm the compatible driver and runtime matrix.
+- **GPU-fractioning.** Measure restart times to set the fallback grace period. Set memory headroom, base policy, NRI and recovery deadlines from measurements. Confirm the compatible driver and runtime matrix.
 
 After review, link implementation issues under [#157](https://github.com/kai-scheduler/gpu-fractioning/issues/157) for admission, Node publication, [MPS lifecycle](https://github.com/kai-scheduler/gpu-fractioning/issues/201), metrics and qualification before closing #163.
