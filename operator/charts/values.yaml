@@ -142,8 +142,9 @@ fractioningAgent:
   logLevel: ""
   # criSocketPath is the CRI runtime socket fractiond uses to stop containers
   # during retroactive enforcement. Empty resolves to CRI-O's socket on OpenShift
-  # and leaves the CR field unset elsewhere, where the API server defaults it to
-  # containerd's. Set it for any other runtime or socket location.
+  # and leaves the CR field unset elsewhere, where the operator and fractiond
+  # default it to containerd's (/run/containerd/containerd.sock). Set it for any
+  # other runtime or socket location.
   #
   # A wrong path does not fail loudly: only the socket's parent directory is
   # mounted, with DirectoryOrCreate, so retroactive enforcement silently never
@@ -152,6 +153,9 @@ fractioningAgent:
 
 metricsAgent:
   enabled: true
+  # logLevel for metricsd (debug, info, warn, error). Empty keeps metricsd's
+  # default (info).
+  logLevel: ""
   # metricNames overrides the exported Prometheus metric names. Leave empty to
   # keep the built-in gpu_fractioning_* names. Set them to integrate with a consumer
   # that expects specific names. Labels are fixed: namespace, pod, pod_uuid,
@@ -160,6 +164,12 @@ metricsAgent:
     # gpuMemoryUsedBytes: <metric name>
     # gpuSmUtilizationPercent: <metric name>
     # gpuSmUtilizationPercentNormalized: <metric name>
+  # volumes are additional volumes added to the fractiond DaemonSet pod when
+  # metricsd is enabled (e.g. an alternative NVML backend in test clusters).
+  volumes: []
+  # volumeMounts are additional volume mounts added to the metricsd container.
+  # Each entry must reference a volume declared in volumes.
+  volumeMounts: []
 
 # crdUpgrader is the pre-install/pre-upgrade hook Job that applies the
 # GpuFractioningConfig CRD. Helm installs a chart's crds/ once and never updates

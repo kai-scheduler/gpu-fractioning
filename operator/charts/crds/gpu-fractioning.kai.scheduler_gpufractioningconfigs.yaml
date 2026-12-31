@@ -65,9 +65,10 @@ spec:
                     type: string
                   failOpen:
                     description: |-
-                      failOpen controls behavior when annotation parsing fails.
-                      If true, the container is created without GPU memory limits.
-                      Default: false
+                      failOpen controls behavior when annotation parsing fails. If true, do not
+                      fail container creation on annotation parse errors: a bad GPU memory
+                      annotation starts the container without GPU memory limits, and a bad
+                      compute-mode annotation falls back to time-slicing. Default: false.
                     type: boolean
                   logLevel:
                     description: |-
@@ -2271,7 +2272,7 @@ spec:
                   maxRetries:
                     description: |-
                       maxRetries is the maximum number of MPS daemon restart attempts before giving up.
-                      0 means unlimited. Default: 0.
+                      0 means unlimited. Default: 5.
                     format: int32
                     type: integer
                   resources:
